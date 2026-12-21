@@ -57,6 +57,23 @@ scenario must have trades and positive returns in both development partitions,
 at least the configured minimum combined trades, and a positive robustness
 score. Selection is a research screen, not a deployment authorization.
 
+For a reproducible shared-capital, multi-market simulation with synchronized
+candles, use:
+
+```bash
+python -m autonomous_trading.cli portfolio-backtest \
+  --market BTCUSDT=data/raw/BTCUSDT_1h.csv \
+  --market ETHUSDT=data/raw/ETHUSDT_1h.csv --interval 1h \
+  --report reports/portfolio.json
+```
+
+Inputs must be complete, gap-free, interval-aligned and have identical candle
+timestamps. The JSON report records CSV checksums, assumptions, risk limits,
+and trades. The caller must verify that all markets share a quote currency and
+correct point values. Portfolio daily loss and drawdown use realized equity;
+the simulator does not model funding, partial fills, market impact or
+mark-to-market portfolio drawdown. It is not a live or forward test.
+
 ## Continuous forward paper testing
 
 ```bash

@@ -250,6 +250,8 @@ during open positions. The engine assumes point value 1, does not model
 correlation-aware risk, funding, borrow, exchange-specific quantity steps,
 partial fills or market impact. It uses the available timestamps and does not
 invent missing bars. Do not interpret results as validated profitability.
+The `portfolio-backtest` CLI adds a stricter synchronized-input path and
+records input hashes and configuration; see `FORWARD_TESTING.md`.
 
 
 ## Milestone 10: out-of-sample strategy validation

@@ -112,6 +112,11 @@ markets and crypto is not a substitute for gold or indices.
   stop-gap loss bounded or validate an instrument specification's provenance.
 - Portfolio correlation checks depend on caller-provided aligned return data;
   asynchronous markets and mark quality still require careful handling.
+- The `portfolio-backtest` CLI now requires distinct input files with identical,
+  completed, gap-free candle timelines and records source hashes and
+  configuration. This avoids asynchronous-bar ambiguity in that CLI path, but
+  the underlying portfolio simulator still uses realized-only daily loss and
+  drawdown, assumed point values, and no funding or partial-fill model.
 
 ### Medium — automation and maintenance
 

@@ -6,12 +6,14 @@ import argparse
 import json
 from pathlib import Path
 from dataclasses import asdict
+from datetime import datetime, timezone
 import time
 
 from .backtest import BacktestConfig, run_backtest
 from .market_data import ingest_csv
 from .reporting import build_report, build_validation_report, write_json_report, write_trade_csv
-from .reporting import build_chronological_report, build_sensitivity_report
+from .reporting import build_chronological_report, build_portfolio_report, build_sensitivity_report
+from .portfolio_backtest import PortfolioConfig, run_portfolio_backtest
 from .research import ParameterScenario, run_parameter_sensitivity
 from .validation import evaluate_chronological_splits, validate_strategy_set
 from .live_feed import CandleStore, LiveCandleCollector
@@ -110,6 +112,24 @@ def build_parser() -> argparse.ArgumentParser:
     sensitivity.add_argument("--allow-gaps", action="store_true",
                              help="allow detected missing intervals (disclosed in report)")
 
+    portfolio = sub.add_parser(
+        "portfolio-backtest", help="backtest synchronized market CSVs with shared capital"
+    )
+    portfolio.add_argument("--market", action="append", required=True, metavar="SYMBOL=CSV",
+                           help="market label and CSV path; specify at least twice")
+    portfolio.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
+    portfolio.add_argument("--strategies", nargs="+",
+                           choices=("trend_breakout", "mean_reversion"),
+                           default=("trend_breakout", "mean_reversion"))
+    portfolio.add_argument("--initial-equity", type=float, default=10_000.0)
+    portfolio.add_argument("--risk-fraction", type=float, default=0.0025)
+    portfolio.add_argument("--fee-rate", type=float, default=0.0005)
+    portfolio.add_argument("--slippage-rate", type=float, default=0.0002)
+    portfolio.add_argument("--max-positions", type=int, default=3)
+    portfolio.add_argument("--max-open-risk", type=float, default=0.005)
+    portfolio.add_argument("--max-daily-loss", type=float, default=0.01)
+    portfolio.add_argument("--report", default="reports/portfolio_backtest.json")
+
     download = sub.add_parser("download", help="download and strictly validate historical Binance spot candles")
     download.add_argument("--symbol", required=True)
     download.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
@@ -177,6 +197,76 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(json.dumps([item.__dict__ for item in results], indent=2))
         print(f"SQLite feed store: {args.db}")
         return 0 if all(item.healthy for item in results) else 2
+
+    if args.command == "portfolio-backtest":
+        markets, source_files, hashes, quality_by_symbol = {}, {}, {}, {}
+        input_paths = set()
+        timestamps = None
+        now = datetime.now(timezone.utc)
+        seconds = INTERVAL_SECONDS[args.interval]
+        for item in args.market:
+            symbol, separator, path_text = item.partition("=")
+            symbol, path_text = symbol.strip().upper(), path_text.strip()
+            if not separator or not symbol.isalnum() or not path_text or symbol in markets:
+                raise SystemExit("Each market must be a unique SYMBOL=CSV pair.")
+            path = Path(path_text)
+            resolved_path = path.resolve()
+            if resolved_path in input_paths:
+                raise SystemExit("Each portfolio market must use a distinct input CSV.")
+            input_paths.add(resolved_path)
+            before_hash = sha256_file(path)
+            ingestion = ingest_csv(path, expected_interval_seconds=seconds)
+            after_hash = sha256_file(path)
+            if before_hash != after_hash:
+                raise SystemExit(f"{symbol}: CSV changed while being read.")
+            if not ingestion.report.passed or len(ingestion.candles) < 60:
+                raise SystemExit(f"{symbol}: invalid, gapped or insufficient candle history.")
+            if (now - ingestion.candles[-1].timestamp).total_seconds() < seconds:
+                raise SystemExit(f"{symbol}: latest candle is incomplete or in the future.")
+            current_timestamps = tuple(c.timestamp for c in ingestion.candles)
+            if timestamps is not None and current_timestamps != timestamps:
+                raise SystemExit("Portfolio markets must have identical candle timestamps.")
+            timestamps = current_timestamps
+            markets[symbol] = ingestion.candles
+            source_files[symbol] = str(path)
+            hashes[symbol] = before_hash
+            quality_by_symbol[symbol] = asdict(ingestion.report)
+        if len(markets) < 2:
+            raise SystemExit("Portfolio backtest requires at least two markets.")
+        protected_paths = input_paths | {
+            path.with_suffix(path.suffix + ".manifest.json") for path in input_paths
+        }
+        if Path(args.report).resolve() in protected_paths:
+            raise SystemExit("Portfolio report cannot overwrite an input CSV or its manifest.")
+        config = PortfolioConfig(
+            backtest=BacktestConfig(
+                initial_equity=args.initial_equity, risk_fraction=args.risk_fraction,
+                fee_rate=args.fee_rate, slippage_rate=args.slippage_rate,
+            ),
+            max_positions=args.max_positions,
+            max_open_risk_fraction=args.max_open_risk,
+            max_daily_loss_fraction=args.max_daily_loss,
+        )
+        result = run_portfolio_backtest(markets, tuple(args.strategies), config)
+        report = build_portfolio_report(
+            result, instruments=list(markets), strategies=list(args.strategies),
+            source_files=source_files, data_quality=quality_by_symbol,
+        )
+        report["interval"] = args.interval
+        report["source_sha256"] = hashes
+        report["configuration"] = asdict(config)
+        report["synchronized_timestamps"] = True
+        report["limitations"] = [
+            item for item in report["limitations"] if not item.startswith("Asynchronous markets")
+        ]
+        report["limitations"].append(
+            "The caller must verify all instruments share the same quote currency and valid point values; "
+            "labels and checksums do not verify market provenance."
+        )
+        write_json_report(report, args.report)
+        print(json.dumps(report["performance"], indent=2))
+        print(f"JSON report: {args.report}")
+        return 0
 
     expected = INTERVAL_SECONDS.get(args.interval)
     ingestion = ingest_csv(args.csv, expected_interval_seconds=expected)
