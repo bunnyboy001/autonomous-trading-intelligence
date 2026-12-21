@@ -1,0 +1,87 @@
+# Initial engineering audit and implementation plan
+
+## Status and evidence
+
+This project is a paper-only research prototype, not an unattended or validated
+trading system. Its two OHLCV strategy baselines, simulated broker, public Binance
+spot data adapter, SQLite stores, walk-forward folds and tests provide useful
+starting points. No authenticated account or order-placement connector is
+required or authorized. The checked-in research run is explicitly synthetic.
+Software tests do not establish live connectivity or strategy performance.
+This initial audit is not a line-by-line review of every file or a complete
+security assessment; the remaining inventory and verification are still due.
+
+The prior README's 105-test claim was historical: the baseline on this checkout
+was 112 passing tests. That is not independent confirmation of every milestone.
+The checked-in synthetic backtest and walk-forward commands reproduced the
+documented trade count and rounded performance figures before simulation fixes.
+Those figures remain synthetic and are subject to the defects listed below.
+The notebook and documentation describe a temporary Colab workflow; they are
+not evidence that a continuous forward session is operating. Do not rely on the
+current prototype for unattended paper trading.
+
+## Highest-priority gaps
+
+- **Simulation correctness:** The single-market backtest does not check stops or
+  targets on its entry candle. The portfolio backtest processes a candle's full
+  high/low exits before allocating entries at that same candle's open, and also
+  skips exit checks for new positions on their entry candle. Both can bias
+  results. Position sizing in these research backtests does not include fees in
+  the initial risk budget; drawdown measures are realized, not marked-to-market.
+  Existing reports are historical smoke-test outputs, not validated evidence.
+- **Forward safety:** Startup history must not be traded as new data; current
+  ticker prices must not silently fall back to candle closes. These safeguards
+  and a missed-candle stop are implemented in the first batch. Missed candles
+  currently require operator review, not automatic recovery. SQLite order and
+  cursor updates are not an atomic transaction; concurrent runners are not
+  protected by a process lease. Rejected/no-signal decisions are not all
+  persisted. Restart with any order history is deliberately blocked because
+  equity, positions, peak drawdown and daily risk state are not reconstructed.
+- **Risk:** Daily loss protection uses realized rather than total marked losses.
+  Correlation checks are optional and rely on caller-supplied aligned data.
+  Binance metadata does not yet enforce all applicable notional filters.
+  Estimated costs are not a guarantee against gaps or fills.
+- **Data:** The adapter uses several Binance hosts, not independent providers.
+  Retry/backoff and rate-limit handling, live gap validation, timestamp
+  alignment and persistent feed recovery need hardening. Gold and equity-index
+  sources and instrument specifications remain unverified and are not
+  represented by crypto.
+- **Research validity:** Fixed-strategy folds are not nested parameter selection
+  with an untouched final holdout. Parameter sensitivity, regime analysis,
+  risk-adjusted returns and stronger multiple-testing/sample-size controls are
+  incomplete. Candle-derived proxies are not genuine order flow, options GEX,
+  funding or order-book data.
+- **Automation:** A CI workflow is configured for tests and Python syntax
+  checks, but its job is disabled with `if: ${{ false }}` because this is a
+  private repository and the session could not verify the account's zero-spend
+  Actions budget. After verifying a zero-overage budget, the owner can remove
+  that condition to enable automatic runs. Formatting,
+  lint and static typing are not yet configured or enforced. The uploaded
+  research reports are existing synthetic artifacts, not new live results.
+  GitHub-hosted CI consumes the account's free quota; the repository cannot
+  guarantee zero overage charges if account spending settings permit them.
+
+## Prioritized batches
+
+1. Establish CI and prevent startup-history entries, ticker fallback and unsafe
+   account resets; stop on missed candles. Preserve paper-only operation.
+2. Correct event ordering, entry-bar stops, gap fills, cost-inclusive sizing
+   and marked-equity drawdown in both backtesters; add regression tests and
+   regenerate clearly labelled synthetic reports.
+3. Implement atomic durable event, cursor, position, equity and risk state;
+   single-runner protection; complete decision auditing; replay only for
+   state recovery, never as live forward trades. Test crashes and restarts.
+4. Validate feed continuity and completed candles, add bounded backoff honoring
+   rate limits, verified independent free sources and timestamp-safe storage.
+   Investigate gold and indices separately without substituting crypto.
+5. Add chronological train/validation/untouched holdout research, walk-forward
+   selection, sensitivity and regime analysis, robust statistics and
+   multiple-testing controls. Validate with synthetic fixtures before using
+   independently sourced market data.
+6. Add strategy candidates only after execution correctness; integrate marked
+   daily loss, verified contract specifications, exchange filters and reliable
+   correlation-aware risk. Add lint, formatting and type-check baselines.
+
+All batches require focused regression tests, the complete suite and updated
+documentation. No paid services, real-money orders, secrets, or claims of
+profitability are authorized.

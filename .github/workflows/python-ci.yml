@@ -1,0 +1,42 @@
+name: Python CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Disabled until the repository owner verifies a zero-overage Actions budget.
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: autonomous_trading_intelligence
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install project and test runner
+        run: python -m pip install -e . pytest
+      - name: Check Python syntax
+        run: python -m compileall -q src tests
+      - name: Run complete test suite
+        run: python -m pytest -ra --junitxml=pytest-results.xml
+      - name: Upload test and synthetic research reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-synthetic-research-reports
+          path: |
+            autonomous_trading_intelligence/pytest-results.xml
+            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/README.md
+            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/backtest.json
+            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/validation.json
+          if-no-files-found: warn
+          retention-days: 7

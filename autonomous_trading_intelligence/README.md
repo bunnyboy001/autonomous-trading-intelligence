@@ -563,9 +563,11 @@ not yet provide broker-state recovery, a supervised always-on service, alerts,
 or a live execution adapter. It remains paper-only. This environment cannot
 resolve external hosts, so no real-time network feed was verified here.
 
-Tests: `python -m pytest -q` — 105 passed in the current test suite.
+Run the current test suite with `python -m pytest -q`. Historical milestone test counts are not current evidence.
 
 ## Live-data historical and forward paper workflows
+
+See [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for known safety and research limitations and the prioritized implementation plan. Existing backtest results are not evidence of a validated edge.
 
 See `FORWARD_TESTING.md` for the public Binance endpoint strategy, backward-paginated historical downloader, backtest/walk-forward commands, and continuous paper-only forward runner.
 
@@ -578,6 +580,6 @@ python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
 ```
 
-The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It refuses to restart a database with open simulated positions until full broker-state recovery exists. Live orders remain impossible through this codebase.
+The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It refuses to restart a database with any paper order history until full broker-state recovery exists. Live orders remain impossible through this codebase.
 
 A synthetic pipeline smoke test is retained under `research_runs/synthetic_smoke_2026-12-21/`. It is not real-market evidence. The current execution environment could not resolve external DNS during the live connectivity probe, so actual live-feed health and real-market backtest results remain unverified here.

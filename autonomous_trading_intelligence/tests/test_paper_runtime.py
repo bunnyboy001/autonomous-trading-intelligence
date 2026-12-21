@@ -90,24 +90,31 @@ class PaperRuntimeTests(unittest.TestCase):
         idea = TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9)
         with patch("autonomous_trading.paper_runtime.make_decision",
                    return_value=Decision(idea, "trending_up", "test signal")):
-            first = runtime.run_once()
+            initial = runtime.run_once()
+            self.assertEqual(initial.open_positions, 0)
+            self.assertIn("awaiting", initial.symbols[0].decision)
+            provider.candles = tuple(history + [Candle(now, 105, 106, 104, 105, 50)])
+            collector.clock = lambda: now + timedelta(minutes=1, seconds=30)
+            with patch("autonomous_trading.paper_execution.datetime", wraps=datetime) as broker_clock:
+                broker_clock.now.return_value = now + timedelta(minutes=1, seconds=30)
+                first = runtime.run_once()
         self.assertEqual(first.open_positions, 1)
         order = broker.open_orders[0]
         self.assertGreater(order.entry_price, 105.0)  # entry slippage applied to live ticker snapshot
 
-        # First newly completed candle began at the fill time: OHLC is skipped.
-        entry_bar = Candle(now, 105, 120, 90, 110, 50)
-        provider.candles = tuple(history + [entry_bar])
-        collector.clock = lambda: now + timedelta(minutes=2)
+        # A candle that began before the fill cannot be used to manage it.
+        entry_bar = Candle(now + timedelta(minutes=1), 105, 120, 90, 110, 50)
+        provider.candles = provider.candles + (entry_bar,)
+        collector.clock = lambda: now + timedelta(minutes=2, seconds=30)
         with patch("autonomous_trading.paper_runtime.make_decision",
                    return_value=Decision(None, "range_or_neutral", "no setup")):
             runtime.run_once()
         self.assertEqual(len(broker.open_orders), 1)
 
         # A later completed candle is eligible to manage the existing order.
-        next_bar = Candle(now + timedelta(minutes=1), 110, 115, 109, 112, 40)
-        provider.candles = tuple(history + [entry_bar, next_bar])
-        collector.clock = lambda: now + timedelta(minutes=3)
+        next_bar = Candle(now + timedelta(minutes=2), 110, 115, 109, 112, 40)
+        provider.candles = provider.candles + (next_bar,)
+        collector.clock = lambda: now + timedelta(minutes=3, seconds=30)
         with patch("autonomous_trading.paper_runtime.make_decision",
                    return_value=Decision(None, "range_or_neutral", "no setup")):
             runtime.run_once()
@@ -126,8 +133,52 @@ class PaperRuntimeTests(unittest.TestCase):
         store = TradeStore(self.db)
         broker = PaperBroker(fee_rate=0, slippage_rate=0)
         store.save(broker.open_position(TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9), 1))
-        with self.assertRaisesRegex(RuntimeError, "Open paper positions exist"):
+        with self.assertRaisesRegex(RuntimeError, "Paper order history exists"):
             build_paper_runtime(str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec})
+
+    def test_runtime_refuses_restart_with_closed_paper_order(self):
+        from autonomous_trading.models import Side, TradeIdea
+        store = TradeStore(self.db)
+        broker = PaperBroker(fee_rate=0, slippage_rate=0)
+        broker.open_position(TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9), 1)
+        store.save(broker.process_bar("BTCUSDT", 105, 99, 104)[0])
+        with self.assertRaisesRegex(RuntimeError, "Paper order history exists"):
+            build_paper_runtime(str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec})
+
+    def test_missing_ticker_cannot_open_from_candle_close(self):
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        from autonomous_trading.models import Side, TradeIdea
+
+        provider = FakeProvider(self.candles)
+        provider.fetch_last_price = None
+        runtime = self.make_runtime(provider)
+        runtime.run_once()
+        self.now += timedelta(minutes=1)
+        provider.candles += (Candle(self.now - timedelta(minutes=1), 100, 101, 99, 100, 10),)
+        idea = TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9)
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "test signal")):
+            result = runtime.run_once()
+        self.assertIn("ticker_unavailable", result.symbols[0].decision)
+        self.assertEqual(result.open_positions, 0)
+
+    def test_missed_candles_halt_without_advancing_cursor(self):
+        from unittest.mock import patch
+        provider = FakeProvider(self.candles)
+        runtime = self.make_runtime(provider)
+        runtime.run_once()
+        cursor = runtime.candle_store.get_runtime_cursor("BTCUSDT", "1m")
+        self.now += timedelta(minutes=3)
+        provider.candles += tuple(
+            Candle(self.now - timedelta(minutes=i), 100, 101, 99, 100, 10)
+            for i in (3, 2, 1)
+        )
+        with patch("autonomous_trading.paper_runtime.make_decision") as decide:
+            result = runtime.run_once()
+        decide.assert_not_called()
+        self.assertIn("missed_candles", result.symbols[0].decision)
+        self.assertEqual(runtime.candle_store.get_runtime_cursor("BTCUSDT", "1m"), cursor)
 
     def test_missing_instrument_metadata_fails_closed(self):
         with self.assertRaisesRegex(ValueError, "specifications required"):

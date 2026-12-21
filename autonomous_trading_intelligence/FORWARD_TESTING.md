@@ -34,10 +34,12 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 - Fee (0.10% per side) and slippage (0.05% per side) are explicit conservative assumptions, not a quote of the user's account fee tier.
 - Spot mode is long-only; short candidates are skipped because spot inventory does not create a short-selling facility.
 - Signals use the latest completed candle. Paper entry uses a subsequent ticker-price snapshot, not the historical candle open.
+- On the first healthy cycle the runner records a cursor and waits for a newly completed candle; it does not trade on startup history. A missing live ticker prevents an entry.
+- If more than one candle has elapsed since the cursor, processing halts for that symbol without advancing the cursor. This requires operator review; missed position exits are not reconstructed automatically.
 - The OHLC bar in which an order was opened is skipped for stop/target evaluation because OHLC cannot establish whether the extreme occurred before or after the simulated fill.
 - Completed-candle processing cursors persist in SQLite to prevent duplicate decisions after a restart.
 - The SQLite file stores feed health, candles, runtime cursors and paper trade lifecycle records.
-- Until full broker equity/position recovery is implemented, the runner refuses to restart a database containing an open paper position. This fail-closed behavior prevents silently losing an open simulated position; use a new database only when intentionally starting a separate paper experiment.
+- Until full broker equity, daily-loss and drawdown recovery is implemented, the runner refuses to restart a database containing **any** paper order history, including closed positions. This prevents silently resetting the account and its risk controls; use a new database only when intentionally starting a separate paper experiment.
 - No real orders are submitted. This is a paper-only forward research process.
 
 ## Important market limitations

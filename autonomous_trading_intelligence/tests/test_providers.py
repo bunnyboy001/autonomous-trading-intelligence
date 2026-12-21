@@ -28,13 +28,32 @@ class ProviderTests(unittest.TestCase):
             self.provider.fetch_klines("BTCUSDT", "1h", 2000)
 
     def test_fetch_klines_uses_read_only_public_endpoint(self):
-        fake = [[1767225600000, "100", "105", "99", "103", "12"]]
+        fake = [[1767225600000, "100", "105", "99", "103", "12", 1767229199999]]
         with patch.object(self.provider, "_request", return_value=fake) as request:
             candles = self.provider.fetch_klines("BTCUSDT", "1h", 1)
         self.assertEqual(len(candles), 1)
         params = request.call_args.args[0]
         self.assertEqual(params["symbol"], "BTCUSDT")
         self.assertEqual(params["interval"], "1h")
+
+    def test_rejects_nonfinite_and_invalid_low(self):
+        for row in (
+            [1767225600000, "nan", "105", "99", "103", "12"],
+            [1767225600000, "100", "105", "101", "103", "12"],
+            [1767225600000, "100", "105", "99", "103", "inf"],
+        ):
+            with self.subTest(row=row), self.assertRaises(MarketDataError):
+                self.provider._to_candle(row)
+
+    def test_rejects_missing_or_invalid_close_time(self):
+        rows = (
+            [1767225600000, "100", "105", "99", "103", "12"],
+            [1767225600000, "100", "105", "99", "103", "12", 1767225599999],
+        )
+        for row in rows:
+            with self.subTest(row=row), patch.object(self.provider, "_request", return_value=[row]):
+                with self.assertRaises(MarketDataError):
+                    self.provider.fetch_klines("BTCUSDT", "1h", 1)
 
     def test_fetch_klines_excludes_forming_candle(self):
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)

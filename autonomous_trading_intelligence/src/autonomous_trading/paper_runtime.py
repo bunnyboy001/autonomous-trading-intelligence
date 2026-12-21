@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import isfinite
 from typing import Iterable, Mapping
 
 from .decision import make_decision
 from .engine import EngineEvent, PaperTradingEngine
 from .features import build_features
-from .live_feed import CandleStore, LiveCandleCollector, FeedCycle
+from .live_feed import CandleStore, LiveCandleCollector, FeedCycle, INTERVAL_SECONDS
 from .market_data import Candle
 from .models import TradeIdea
 from .portfolio_risk import InstrumentSpec
@@ -74,10 +75,15 @@ class PaperMarketRuntime:
             if (cursor := self.candle_store.get_runtime_cursor(symbol, self.interval)) is not None
         }
 
-    def _current_price(self, symbol: str, fallback: float) -> float:
+    def _current_price(self, symbol: str) -> float:
         provider = self.collector.provider
         fetcher = getattr(provider, "fetch_last_price", None)
-        return float(fetcher(symbol)) if callable(fetcher) else float(fallback)
+        if not callable(fetcher):
+            raise RuntimeError("Provider does not supply a live ticker price")
+        price = float(fetcher(symbol))
+        if not isfinite(price) or price <= 0:
+            raise ValueError("Live ticker price must be positive and finite")
+        return price
 
     @staticmethod
     def _round_price(price: float, tick_size: float, upward: bool) -> float:
@@ -112,17 +118,30 @@ class PaperMarketRuntime:
             previous = self._last_processed.get(symbol)
             open_for_symbol = [o for o in self.engine.broker.open_orders if o.symbol == symbol]
 
+            if previous is None:
+                self._last_processed[symbol] = latest_utc
+                self.candle_store.set_runtime_cursor(symbol, self.interval, latest_utc)
+                results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "initialized; awaiting a newly completed candle"))
+                continue
+
             # Refresh marks independently of candle cadence so stale marks block new risk.
             live_price = None
             if open_for_symbol:
                 try:
-                    live_price = self._current_price(symbol, latest.close)
+                    live_price = self._current_price(symbol)
                     self.engine.update_mark(symbol, live_price, self.collector.clock())
                 except Exception:
                     live_price = None
 
             if previous is not None and latest_utc <= previous:
                 results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "no_new_completed_candle"))
+                continue
+
+            if (latest_utc - previous).total_seconds() != INTERVAL_SECONDS[self.interval]:
+                results.append(RuntimeSymbolResult(
+                    symbol, latest_utc.isoformat(),
+                    "missed_candles; processing halted for operator review",
+                ))
                 continue
 
             # Process only bars that began after an order was opened. The broker
@@ -147,7 +166,7 @@ class PaperMarketRuntime:
                     message = "short_signal_skipped; Binance spot paper mode is long-only"
                 else:
                     try:
-                        entry = self._current_price(symbol, latest.close)
+                        entry = self._current_price(symbol)
                     except Exception as exc:
                         entry = None
                         message = f"ticker_unavailable; no paper order: {type(exc).__name__}: {exc}"
@@ -179,7 +198,7 @@ class PaperMarketRuntime:
             # latest ticker so open-position equity is not left on a stale close.
             if any(o.symbol == symbol for o in self.engine.broker.open_orders):
                 try:
-                    current_mark = self._current_price(symbol, latest.close)
+                    current_mark = self._current_price(symbol)
                     self.engine.update_mark(symbol, current_mark, self.collector.clock())
                 except Exception:
                     pass  # stale-mark guard blocks additional risk until recovered
@@ -212,11 +231,11 @@ def build_paper_runtime(
         raise ValueError(f"Explicit instrument specifications required for: {', '.join(sorted(missing))}")
     candle_store = CandleStore(database_path)
     trade_store = TradeStore(database_path)
-    existing_open = [row for row in trade_store.list_orders() if row["status"] == "open"]
-    if existing_open:
+    existing_orders = trade_store.list_orders()
+    if existing_orders:
         raise RuntimeError(
-            "Open paper positions exist in this database from an earlier process. "
-            "Restart is fail-closed until broker-state recovery is implemented; "
+            "Paper order history exists in this database from an earlier process. "
+            "Restart is fail-closed until broker and risk-state recovery is implemented; "
             "use a fresh database only if you intentionally abandon that paper run."
         )
     broker = PaperBroker(starting_equity=starting_equity)

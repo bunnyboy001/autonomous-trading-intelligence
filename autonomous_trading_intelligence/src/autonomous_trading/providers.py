@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import datetime, timezone
+from math import isfinite
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -120,9 +121,15 @@ class BinancePublicData:
             )
         except (ValueError, TypeError, OverflowError, OSError) as exc:
             raise MarketDataError("Invalid kline values") from exc
+        if not all(isfinite(value) for value in (
+            candle.open, candle.high, candle.low, candle.close, candle.volume
+        )):
+            raise MarketDataError("Non-finite OHLCV value returned by provider")
         if min(candle.open, candle.high, candle.low, candle.close) <= 0:
             raise MarketDataError("Non-positive price returned by provider")
         if candle.high < max(candle.open, candle.close, candle.low):
+            raise MarketDataError("Invalid OHLC relationship returned by provider")
+        if candle.low > min(candle.open, candle.close, candle.high):
             raise MarketDataError("Invalid OHLC relationship returned by provider")
         if candle.volume < 0:
             raise MarketDataError("Negative volume returned by provider")
@@ -156,13 +163,16 @@ class BinancePublicData:
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         closed_rows = []
         for row in rows:
-            if isinstance(row, list) and len(row) > 6:
-                try:
-                    close_time_ms = int(row[6])
-                except (TypeError, ValueError) as exc:
-                    raise MarketDataError("Malformed kline close timestamp") from exc
-                if close_time_ms >= now_ms:
-                    continue
+            if not isinstance(row, list) or len(row) <= 6:
+                raise MarketDataError("Kline is missing its close timestamp")
+            try:
+                open_time_ms, close_time_ms = int(row[0]), int(row[6])
+            except (TypeError, ValueError) as exc:
+                raise MarketDataError("Malformed kline timestamp") from exc
+            if close_time_ms < open_time_ms:
+                raise MarketDataError("Kline closes before it opens")
+            if close_time_ms >= now_ms:
+                continue
             closed_rows.append(row)
         candles = tuple(self._to_candle(row) for row in closed_rows)
         timestamps = [c.timestamp for c in candles]
