@@ -37,7 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     backtest = sub.add_parser("backtest", help="run a historical strategy backtest")
     backtest.add_argument("--csv", required=True, help="OHLCV CSV input")
     backtest.add_argument("--symbol", required=True, help="instrument label, e.g. BTCUSDT")
-    backtest.add_argument("--interval", required=True, help="bar interval, e.g. 1h")
+    backtest.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS),
+                          help="bar interval, e.g. 1h")
     backtest.add_argument(
         "--strategy", choices=("trend_breakout", "mean_reversion"),
         default="trend_breakout",
@@ -56,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     validate = sub.add_parser("validate", help="compare strategies across chronological test folds")
     validate.add_argument("--csv", required=True, help="OHLCV CSV input")
     validate.add_argument("--symbol", required=True, help="instrument label, e.g. BTCUSDT")
-    validate.add_argument("--interval", required=True, help="bar interval, e.g. 1h")
+    validate.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS),
+                          help="bar interval, e.g. 1h")
     validate.add_argument("--strategies", nargs="+",
                           choices=("trend_breakout", "mean_reversion"),
                           default=("trend_breakout", "mean_reversion"))
@@ -74,7 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     split_test.add_argument("--csv", required=True, help="OHLCV CSV input")
     split_test.add_argument("--symbol", required=True, help="instrument label, e.g. BTCUSDT")
-    split_test.add_argument("--interval", required=True, help="bar interval, e.g. 1h")
+    split_test.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS),
+                            help="bar interval, e.g. 1h")
     split_test.add_argument("--strategy", choices=("trend_breakout", "mean_reversion"),
                             default="trend_breakout")
     split_test.add_argument("--train-fraction", type=float, default=0.60)
@@ -92,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sensitivity.add_argument("--csv", required=True)
     sensitivity.add_argument("--symbol", required=True)
-    sensitivity.add_argument("--interval", required=True)
+    sensitivity.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
     sensitivity.add_argument("--strategy", choices=("trend_breakout", "mean_reversion"),
                              default="trend_breakout")
     sensitivity.add_argument("--train-fraction", type=float, default=0.60)

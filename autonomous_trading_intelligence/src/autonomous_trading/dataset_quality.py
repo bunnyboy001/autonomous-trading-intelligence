@@ -66,6 +66,9 @@ def assess_dataset(
     except (OSError, json.JSONDecodeError):
         return DatasetReadiness(False, str(path), None, None, 0, None,
                                 ("Dataset manifest is unreadable or invalid JSON.",))
+    if not isinstance(manifest, dict):
+        return DatasetReadiness(False, str(path), None, None, 0, None,
+                                ("Dataset manifest must be a JSON object.",))
 
     symbol = manifest.get("symbol")
     interval = manifest.get("interval")
@@ -81,9 +84,10 @@ def assess_dataset(
         reasons.append("Manifest CSV filename does not match the selected file.")
     if not isinstance(symbol, str) or not symbol:
         reasons.append("Manifest symbol is missing.")
-    if interval not in _INTERVAL_SECONDS:
+    if not isinstance(interval, str) or interval not in _INTERVAL_SECONDS:
         reasons.append("Manifest interval is unsupported for freshness validation.")
         interval_seconds = None
+        interval = None
     else:
         interval_seconds = _INTERVAL_SECONDS[interval]
 
@@ -104,6 +108,24 @@ def assess_dataset(
     manifest_count = manifest.get("candles_downloaded")
     if manifest_count != len(result.candles):
         reasons.append("Manifest candle count does not match validated CSV rows.")
+    if ("candles_requested" in manifest
+            and manifest["candles_requested"] != len(result.candles)):
+        reasons.append("Dataset does not contain the requested number of candles.")
+
+    if result.candles:
+        for field, candle in (("first_candle_utc", result.candles[0]),
+                              ("last_candle_utc", result.candles[-1])):
+            if field not in manifest:
+                continue
+            try:
+                timestamp = datetime.fromisoformat(manifest[field].replace("Z", "+00:00"))
+                if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                    raise ValueError("timezone is required")
+            except (TypeError, ValueError, AttributeError):
+                reasons.append(f"Manifest {field} is invalid or timezone-naive.")
+                continue
+            if timestamp.astimezone(timezone.utc) != candle.timestamp:
+                reasons.append(f"Manifest {field} does not match the CSV.")
 
     if result.candles and interval_seconds is not None:
         current = now or datetime.now(timezone.utc)
@@ -112,6 +134,8 @@ def assess_dataset(
         age = (current.astimezone(timezone.utc) - result.candles[-1].timestamp).total_seconds()
         if age < 0:
             reasons.append("Dataset contains a candle timestamp in the future.")
+        elif age < interval_seconds:
+            reasons.append("Dataset contains an incomplete latest candle.")
         elif age > interval_seconds * maximum_age_intervals:
             reasons.append("Latest candle is stale for the declared interval.")
 

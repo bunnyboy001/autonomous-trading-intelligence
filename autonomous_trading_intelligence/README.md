@@ -46,8 +46,9 @@ The implementation is under `src/autonomous_trading/`, with focused tests in
 `timestamp,open,high,low,close,volume`. It requires timezone-aware ISO-8601
 timestamps or Unix seconds, validates OHLC relationships and non-negative
 volume, and reports duplicate timestamps, out-of-order rows, and missing
-intervals. Invalid rows are excluded and reported; the loader never silently
-repairs market data.
+intervals. When an interval is supplied, opening timestamps must align to
+UTC intervals (weekly bars start Monday). Invalid rows are excluded and
+reported; the loader never silently repairs market data.
 
 Example:
 ```python
@@ -434,7 +435,7 @@ feed blocks new risk; it is not a price forecast.
 
 ## Milestone 18: dataset provenance and readiness gate
 
-`dataset_quality.py` adds a fail-closed research-readiness check for downloaded OHLCV CSVs. It verifies the adjacent provenance manifest, manifest version, filename, file size, SHA-256 checksum, validated row count, duplicate/order/gap checks, minimum history length and latest-candle freshness. The downloader now writes file size and SHA-256 into its manifest.
+`dataset_quality.py` adds a fail-closed research-readiness check for downloaded OHLCV CSVs. It verifies the adjacent provenance manifest, manifest version, filename, file size, SHA-256 checksum, validated row count, duplicate/order/alignment/gap checks, minimum history length and latest-candle completeness and freshness. Requested coverage and first/last timestamps are checked when present. The downloader writes file size and SHA-256 into its manifest.
 
 Example:
 ```python

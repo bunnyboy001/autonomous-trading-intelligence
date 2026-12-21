@@ -56,6 +56,32 @@ class MarketDataTests(unittest.TestCase):
         )
         result = ingest_csv(path, expected_interval_seconds=3600)
         self.assertEqual(result.report.gaps_detected, 2)
+        self.assertFalse(result.report.passed)
+
+    def test_rejects_misaligned_or_too_close_timestamps(self):
+        path = self.write_csv(
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-01T00:00:00Z,100,105,99,103,12\n"
+            "2026-01-01T00:30:00Z,100,105,99,103,12\n"
+            "2026-01-01T01:00:00.500Z,100,105,99,103,12\n"
+        )
+        result = ingest_csv(path, expected_interval_seconds=3600)
+        self.assertEqual(result.report.rejected_rows, 2)
+        self.assertFalse(result.report.passed)
+        self.assertTrue(all("interval-aligned" in error for error in result.report.errors))
+
+    def test_weekly_timestamps_use_monday_utc(self):
+        path = self.write_csv(
+            "timestamp,open,high,low,close,volume\n"
+            "2026-01-05T00:00:00Z,100,105,99,103,12\n"
+            "2026-01-12T00:00:00Z,100,105,99,103,12\n"
+        )
+        self.assertTrue(ingest_csv(path, expected_interval_seconds=604800).report.passed)
+
+    def test_missing_timestamp_is_reported_not_crashed(self):
+        path = self.write_csv("timestamp,open,high,low,close,volume\n\n,,,,,\n")
+        result = ingest_csv(path, expected_interval_seconds=3600)
+        self.assertEqual(result.report.rejected_rows, 1)
 
     def test_resamples_complete_one_minute_bars(self):
         start = datetime(2026, 1, 1, tzinfo=timezone.utc)

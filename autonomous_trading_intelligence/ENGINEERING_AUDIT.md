@@ -123,11 +123,15 @@ markets and crypto is not a substitute for gold or indices.
 - CI artifact paths currently reference synthetic reports; they must remain
   labelled as synthetic and must not imply actual research or trading results.
 
-### Low — report portability
+### Medium — historical data persistence
 
-- The original synthetic smoke report embeds an absolute `/tmp` source path
-  while its reproduction instructions use a repository-relative path. This
-  does not alter the research calculation but makes provenance less portable.
+- Downloads now require the requested candle count, validate UTC alignment and
+  completion, and stage data before replacing existing files. The CSV and its
+  manifest are replaced separately, so a crash between replacements can leave
+  a mismatched pair; checksum verification is required before relying on it.
+- The readiness check validates checksums and manifest boundaries where
+  present, but research CLI commands do not automatically require a manifest.
+  Historical coverage remains bounded by the provider's available history.
 
 ## Dependency-ranked plan
 
@@ -135,9 +139,9 @@ markets and crypto is not a substitute for gold or indices.
    atomically persist order, snapshot, decision, and cursor state; reconcile
    ledgers; fail closed on uncertain baselines; prevent duplicate processing
    and concurrent local runners; cover restart and interrupted-write behavior.
-2. **Historical data integrity:** use public sources only; validate requested
-   coverage, interval alignment, duplicates, gaps, checksums and manifest
-   provenance; make downloads reproducible and machine-auditable.
+2. **Historical data integrity:** use public sources only; require manifest
+   verification in reproducible research runs and improve crash-safe handling
+   of CSV/manifest pairs and provider coverage beyond the current limit.
 3. **Live feed diagnosis and reliability:** separate DNS, TLS/HTTPS, endpoint,
    response-schema and stale-data failures; retain per-host health evidence and
    investigate independent free sources. Do not report health until actual

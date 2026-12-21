@@ -84,8 +84,64 @@ class ProviderTests(unittest.TestCase):
             manifest_path = Path(result["manifest_path"])
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(manifest["candles_downloaded"], 3)
+            self.assertEqual(manifest["candles_requested"], 3)
             self.assertTrue(target.exists())
             self.assertEqual(manifest["quality"]["gaps_detected"], 0)
+
+    def test_download_rejects_short_history_without_overwriting_existing_data(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from autonomous_trading.market_data import Candle
+
+        rows = (Candle(datetime(2026, 1, 1, tzinfo=timezone.utc), 100, 105, 99, 103, 12),)
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "history.csv"
+            manifest = target.with_suffix(".csv.manifest.json")
+            target.write_text("existing csv", encoding="utf-8")
+            manifest.write_text("existing manifest", encoding="utf-8")
+            with patch("autonomous_trading.data_pipeline.BinancePublicData.fetch_history",
+                       return_value=rows):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete history"):
+                    download_binance_csv("BTCUSDT", "1h", 2, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "existing csv")
+            self.assertEqual(manifest.read_text(encoding="utf-8"), "existing manifest")
+
+    def test_download_invalid_history_preserves_prior_files(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from autonomous_trading.market_data import Candle
+
+        rows = (
+            Candle(datetime(2026, 1, 1, 0, 30, tzinfo=timezone.utc), 100, 105, 99, 103, 12),
+            Candle(datetime(2026, 1, 1, 1, 30, tzinfo=timezone.utc), 100, 105, 99, 103, 12),
+        )
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "history.csv"
+            manifest = target.with_suffix(".csv.manifest.json")
+            target.write_text("existing csv", encoding="utf-8")
+            manifest.write_text("existing manifest", encoding="utf-8")
+            with patch("autonomous_trading.data_pipeline.BinancePublicData.fetch_history",
+                       return_value=rows):
+                with self.assertRaisesRegex(RuntimeError, "strict validation"):
+                    download_binance_csv("BTCUSDT", "1h", 2, target)
+            self.assertEqual(target.read_text(encoding="utf-8"), "existing csv")
+            self.assertEqual(manifest.read_text(encoding="utf-8"), "existing manifest")
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()),
+                             ["history.csv", "history.csv.manifest.json"])
+
+    def test_download_rejects_incomplete_current_candle(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from autonomous_trading.market_data import Candle
+
+        rows = (Candle(datetime.now(timezone.utc), 100, 105, 99, 103, 12),)
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "history.csv"
+            with patch("autonomous_trading.data_pipeline.BinancePublicData.fetch_history",
+                       return_value=rows):
+                with self.assertRaisesRegex(RuntimeError, "incomplete, future"):
+                    download_binance_csv("BTCUSDT", "1h", 1, target)
+            self.assertFalse(target.exists())
 
     def test_fetch_history_paginates_backwards_from_latest_page(self):
         from autonomous_trading.market_data import Candle
@@ -107,6 +163,13 @@ class ProviderTests(unittest.TestCase):
     def test_fetch_history_rejects_more_than_ten_thousand(self):
         with self.assertRaises(ValueError):
             self.provider.fetch_history("BTCUSDT", "1h", 10001)
+
+    def test_fetch_history_requests_extra_row_for_forming_candle(self):
+        from autonomous_trading.market_data import Candle
+        candle = Candle(datetime(2026, 1, 1, tzinfo=timezone.utc), 100, 105, 99, 103, 12)
+        with patch.object(self.provider, "fetch_klines", return_value=(candle,)) as fetch:
+            self.assertEqual(self.provider.fetch_history("BTCUSDT", "1h", 1), (candle,))
+        self.assertEqual(fetch.call_args.args[2], 2)
 
     def test_fetch_last_price_parses_public_ticker(self):
         with patch.object(self.provider, "_request_payload", return_value={"symbol": "BTCUSDT", "price": "65000.5"}):

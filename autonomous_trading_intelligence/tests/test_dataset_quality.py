@@ -54,6 +54,37 @@ class DatasetQualityTests(unittest.TestCase):
         self.assertFalse(result.ready)
         self.assertIn("Dataset provenance manifest is missing.", result.reasons)
 
+    def test_incomplete_latest_candle_is_not_research_ready(self):
+        result = assess_dataset(
+            self.path, minimum_candles=20,
+            now=datetime(2025, 1, 1, 23, 30, tzinfo=timezone.utc),
+        )
+        self.assertFalse(result.ready)
+        self.assertTrue(any("incomplete" in reason for reason in result.reasons))
+
+    def test_inconsistent_requested_count_and_boundaries_fail(self):
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest.update({
+            "candles_requested": 25,
+            "first_candle_utc": "2025-01-01T01:00:00+00:00",
+            "last_candle_utc": "2025-01-01T23:00:00",
+        })
+        self.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = assess_dataset(
+            self.path, minimum_candles=20,
+            now=datetime(2025, 1, 2, 0, 30, tzinfo=timezone.utc),
+        )
+        self.assertFalse(result.ready)
+        self.assertTrue(any("requested number" in reason for reason in result.reasons))
+        self.assertTrue(any("first_candle_utc" in reason for reason in result.reasons))
+        self.assertTrue(any("last_candle_utc" in reason for reason in result.reasons))
+
+    def test_non_object_manifest_fails_closed(self):
+        self.manifest_path.write_text("[]", encoding="utf-8")
+        result = assess_dataset(self.path)
+        self.assertFalse(result.ready)
+        self.assertIn("Dataset manifest must be a JSON object.", result.reasons)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,16 @@ seconds:
 
 It uses public `/api/v3/klines`, `/api/v3/ticker/price`, and `/api/v3/exchangeInfo` endpoints only. No API key, account endpoint, wallet endpoint, order endpoint, or withdrawal endpoint is used. Binance documents these public market-data URLs and their unauthenticated availability in its market-data-only documentation.
 
-Historical downloads use backward pagination from the newest closed candle, so requests above 1,000 candles do not silently stop at the first page. The CSV is validated for ordering, duplicates, OHLC validity and missing intervals; a SHA-256 manifest is written alongside it.
+Historical downloads use backward pagination from the newest closed candle.
+They reject short responses rather than silently accepting less than the
+requested coverage. CSV validation checks UTC interval alignment, ordering,
+duplicates, OHLC validity and missing intervals; a SHA-256 manifest records
+the requested and received counts. Failed validation leaves existing files
+unchanged. CSV and manifest replacements are separate operations: if a process
+is interrupted between them, verify the checksum before using the dataset.
+`assess_dataset` also rejects incomplete latest candles and inconsistent
+requested counts or recorded first/last timestamps. Older manifests without
+those optional fields remain supported.
 
 ## Historical download and backtest
 

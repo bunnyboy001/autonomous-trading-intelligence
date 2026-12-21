@@ -33,7 +33,8 @@ class DataQualityReport:
 
     @property
     def passed(self) -> bool:
-        return self.rejected_rows == 0 and self.duplicate_timestamps == 0 and self.out_of_order_rows == 0
+        return (self.rejected_rows == 0 and self.duplicate_timestamps == 0
+                and self.out_of_order_rows == 0 and self.gaps_detected == 0)
 
 
 @dataclass(frozen=True)
@@ -46,6 +47,8 @@ _REQUIRED_COLUMNS = ("timestamp", "open", "high", "low", "close", "volume")
 
 
 def _parse_timestamp(value: str) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("timestamp is missing")
     value = value.strip()
     try:
         # Numeric timestamps are interpreted as Unix seconds.
@@ -84,7 +87,13 @@ def ingest_csv(path: str | Path, expected_interval_seconds: int | None = None) -
 
     Required header: timestamp,open,high,low,close,volume.
     Timestamps must be timezone-aware ISO-8601 strings or Unix seconds.
+    When an interval is supplied, timestamps must align to UTC interval opens;
+    weekly candles are anchored to Monday 00:00 UTC.
     """
+    if expected_interval_seconds is not None and (
+        not isinstance(expected_interval_seconds, int) or expected_interval_seconds <= 0
+    ):
+        raise ValueError("expected_interval_seconds must be a positive integer")
     file_path = Path(path)
     accepted: list[Candle] = []
     errors: list[str] = []
@@ -113,6 +122,13 @@ def ingest_csv(path: str | Path, expected_interval_seconds: int | None = None) -
                 errors.append(f"line {line_number}: {message}")
                 continue
 
+            if expected_interval_seconds is not None:
+                anchor = datetime(1970, 1, 5 if expected_interval_seconds == 604800 else 1,
+                                  tzinfo=timezone.utc)
+                if (candle.timestamp - anchor) % timedelta(seconds=expected_interval_seconds):
+                    rejected += 1
+                    errors.append(f"line {line_number}: timestamp is not interval-aligned")
+                    continue
             if candle.timestamp in seen:
                 duplicates += 1
                 rejected += 1
@@ -130,12 +146,10 @@ def ingest_csv(path: str | Path, expected_interval_seconds: int | None = None) -
 
     gaps = 0
     if expected_interval_seconds is not None:
-        if expected_interval_seconds <= 0:
-            raise ValueError("expected_interval_seconds must be positive")
         for left, right in zip(accepted, accepted[1:]):
             delta = (right.timestamp - left.timestamp).total_seconds()
-            if delta > expected_interval_seconds * 1.5:
-                gaps += max(1, round(delta / expected_interval_seconds) - 1)
+            if delta > expected_interval_seconds:
+                gaps += int(delta // expected_interval_seconds) - 1
                 errors.append(
                     f"gap between {left.timestamp.isoformat()} and {right.timestamp.isoformat()}"
                 )

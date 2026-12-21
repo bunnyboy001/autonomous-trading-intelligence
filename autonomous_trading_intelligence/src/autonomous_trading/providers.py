@@ -228,7 +228,8 @@ class BinancePublicData:
         """
         if not 1 <= total_candles <= 10_000:
             raise ValueError("total_candles must be between 1 and 10000")
-        page_size = min(1000, total_candles)
+        # The newest response commonly includes the still-forming candle.
+        page_size = min(1000, total_candles + 1)
         newest = list(self.fetch_klines(symbol, interval, page_size))
         if not newest:
             return ()
