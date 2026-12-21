@@ -56,6 +56,46 @@ class LiveFeedTests(unittest.TestCase):
         cycles = collector.run(["BTCUSDT"], max_cycles=2, sleep=lambda _: None)
         self.assertEqual(len(cycles), 2)
 
+    def test_invalid_or_incomplete_candles_do_not_reach_store(self):
+        examples = (
+            self.candles[:1] + self.candles[2:],
+            self.candles + [Candle(self.now, 100, 101, 99, 100, 10)],
+            [Candle(self.now - timedelta(minutes=1), 100, 101, 99, float("nan"), 10)],
+            [Candle((self.now - timedelta(minutes=1)).replace(tzinfo=None), 100, 101, 99, 100, 10)],
+            [Candle(self.now - timedelta(seconds=90), 100, 101, 99, 100, 10)],
+        )
+        for rows in examples:
+            with self.subTest(rows=rows):
+                store = CandleStore(self.db)
+                result = LiveCandleCollector(store, FakeProvider(rows), clock=lambda: self.now).collect_once(
+                    ["BTCUSDT"], limit=10
+                )[0]
+                self.assertFalse(result.healthy)
+                self.assertEqual(store.load("BTCUSDT", "1m"), ())
+
+    def test_gap_between_batches_is_unhealthy(self):
+        store = CandleStore(self.db)
+        collector = LiveCandleCollector(store, FakeProvider(self.candles), clock=lambda: self.now)
+        self.assertTrue(collector.collect_once(["BTCUSDT"])[0].healthy)
+        later = self.now + timedelta(minutes=3)
+        collector.clock = lambda: later
+        collector.provider = FakeProvider([Candle(later - timedelta(minutes=1), 100, 101, 99, 100, 10)])
+        result = collector.collect_once(["BTCUSDT"])[0]
+        self.assertFalse(result.healthy)
+        self.assertIn("gap", result.message)
+        self.assertEqual(len(store.load("BTCUSDT", "1m")), 3)
+
+    def test_revised_completed_candle_is_rejected(self):
+        store = CandleStore(self.db)
+        provider = FakeProvider(self.candles)
+        collector = LiveCandleCollector(store, provider, clock=lambda: self.now)
+        self.assertTrue(collector.collect_once(["BTCUSDT"])[0].healthy)
+        last = self.candles[-1]
+        provider.candles = self.candles[:-1] + [Candle(last.timestamp, 100, 102, 99, 100, 10)]
+        result = collector.collect_once(["BTCUSDT"])[0]
+        self.assertFalse(result.healthy)
+        self.assertIn("revised", result.message)
+
 
 if __name__ == "__main__":
     unittest.main()

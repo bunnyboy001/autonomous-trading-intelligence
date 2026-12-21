@@ -10,6 +10,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import isfinite
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -22,6 +23,28 @@ INTERVAL_SECONDS = {
     "8h": 28800, "12h": 43200, "1d": 86400, "3d": 259200,
     "1w": 604800,
 }
+
+
+def _validate_candles(candles: Iterable[Candle], seconds: int, observed: datetime) -> None:
+    previous = None
+    for candle in candles:
+        if candle.timestamp.tzinfo is None or candle.timestamp.utcoffset() is None:
+            raise MarketDataError("Candle timestamp must be timezone-aware")
+        timestamp = candle.timestamp.astimezone(timezone.utc)
+        anchor = 4 * 86400 if seconds == INTERVAL_SECONDS["1w"] else 0
+        if (timestamp.timestamp() - anchor) % seconds != 0:
+            raise MarketDataError("Candle timestamp is not aligned to its interval")
+        if (observed - timestamp).total_seconds() < seconds:
+            raise MarketDataError("Provider returned an incomplete or future candle")
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        if (not all(isfinite(value) for value in values)
+                or min(values[:4]) <= 0 or candle.volume < 0
+                or candle.high < max(candle.open, candle.close, candle.low)
+                or candle.low > min(candle.open, candle.close, candle.high)):
+            raise MarketDataError("Provider returned invalid OHLCV values")
+        if previous is not None and (timestamp - previous).total_seconds() != seconds:
+            raise MarketDataError("Candle sequence contains a gap, duplicate or out-of-order timestamp")
+        previous = timestamp
 
 
 @dataclass(frozen=True)
@@ -145,6 +168,17 @@ class LiveCandleCollector:
                 candles = self.provider.fetch_klines(symbol, interval, limit)
                 if not candles:
                     raise MarketDataError("No completed candles returned")
+                _validate_candles(candles, seconds, observed)
+                existing = self.store.load(symbol, interval, limit)
+                if existing and candles[-1].timestamp < existing[-1].timestamp:
+                    raise MarketDataError("Provider returned older data than the stored latest candle")
+                merged = {c.timestamp.astimezone(timezone.utc): c for c in existing}
+                for candle in candles:
+                    timestamp = candle.timestamp.astimezone(timezone.utc)
+                    if timestamp in merged and merged[timestamp] != candle:
+                        raise MarketDataError("Provider revised an existing completed candle")
+                    merged[timestamp] = candle
+                _validate_candles((merged[key] for key in sorted(merged)), seconds, observed)
                 latest = candles[-1].timestamp.astimezone(timezone.utc)
                 lag = (observed - latest).total_seconds()
                 healthy = -1 <= lag <= seconds * self.maximum_lag_intervals

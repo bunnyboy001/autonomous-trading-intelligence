@@ -10,6 +10,9 @@ required or authorized. The checked-in research run is explicitly synthetic.
 Software tests do not establish live connectivity or strategy performance.
 This initial audit is not a line-by-line review of every file or a complete
 security assessment; the remaining inventory and verification are still due.
+On 2026-12-21 a single BTCUSDT, ETHUSDT and SOLUSDT public collection attempt
+failed because this execution environment could not resolve the Binance hosts.
+No live candles or forward paper trades were obtained in that attempt.
 
 The prior README's 105-test claim was historical: the baseline on this checkout
 was 112 passing tests. That is not independent confirmation of every milestone.
@@ -46,9 +49,11 @@ current prototype for unattended paper trading.
   an actual midnight equity mark. Correlation checks are optional and rely on caller-supplied aligned data.
   Binance metadata does not yet enforce all applicable notional filters.
   Estimated costs are not a guarantee against gaps or fills.
-- **Data:** The adapter uses several Binance hosts, not independent providers.
-  Retry/backoff and rate-limit handling, live gap validation, timestamp
-  alignment and persistent feed recovery need hardening. Gold and equity-index
+- **Data:** The collector now rejects incomplete, misaligned, invalid,
+  discontinuous or revised completed candles, including gaps against stored
+  history. Recovery is deliberately manual. The adapter uses several Binance
+  hosts, not independent providers. Retry/backoff and rate-limit handling and
+  persistent feed recovery need hardening. Gold and equity-index
   sources and instrument specifications remain unverified and are not
   represented by crypto.
 - **Research validity:** Fixed-strategy folds are not nested parameter selection
@@ -78,7 +83,7 @@ current prototype for unattended paper trading.
 3. Implement atomic durable event, cursor, position, equity and risk state;
    single-runner protection; complete decision auditing; replay only for
    state recovery, never as live forward trades. Test crashes and restarts.
-4. Validate feed continuity and completed candles, add bounded backoff honoring
+4. Continue feed hardening: add bounded backoff honoring
    rate limits, verified independent free sources and timestamp-safe storage.
    Investigate gold and indices separately without substituting crypto.
 5. Add chronological train/validation/untouched holdout research, walk-forward
