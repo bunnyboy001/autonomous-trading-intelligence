@@ -11,11 +11,10 @@ fixed-strategy folds, and reporting utilities. There is no live order-submission
 or account-connection implementation. Research artifacts are not evidence of
 profitability.
 
-The latest published revision verified for this work is
-`2c2858ec59b1968673cd1991ca1933826d121547`. Its earlier full-suite result was
-129 passing tests. The local recovery work described below is uncommitted and
-has not been pushed. The full suite now has 150 passing tests and 15 passing
-subtests; Python source and tests also pass `compileall`.
+The recovery and fixed-rule research batch was published as
+`338ed188df61e036f9554e8a436b6fa6b36a2cd1`, with 150 passing tests and 15
+passing subtests at publication. Parameter-sensitivity work described below
+is subsequent development.
 
 The latest independent network probes tested DNS resolution and HTTPS requests
 separately for `data-api.binance.vision`, `api.binance.com`,
@@ -24,6 +23,21 @@ HTTPS returned HTTP 000 because the names could not be resolved. This diagnoses
 the current execution environment's resolver/network path, not Binance service
 availability. No market payload was received or validated, and no live candles
 or forward paper trades were recorded.
+
+On 2026-12-21 at 20:24 UTC, a follow-up environment probe also failed DNS
+for `api.exchange.coinbase.com` and `api.kraken.com`, while
+`www.github.com` resolved. HTTPS attempts to Binance, Coinbase Exchange and
+Kraken failed before a market response. This supports a hostname/network-path
+restriction in this execution environment; it does not establish provider
+outages or prove that other networks can reach the exchanges.
+
+Coinbase Exchange publishes [historical product candles](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles)
+with a documented 300-candle request limit; Kraken publishes a
+[public OHLC endpoint](https://docs.kraken.com/api/docs/rest-api/get-ohlc-data)
+whose latest candle is uncommitted and whose recent-history window is limited.
+Neither integration has been implemented or verified here. Instrument pairs
+and quote currencies must be matched explicitly: USD markets are not USDT
+markets and crypto is not a substitute for gold or indices.
 
 ## Findings, severity-ranked
 
@@ -46,9 +60,11 @@ or forward paper trades were recorded.
   train, validation and final test windows with source checksums, but it does
   not fit or select parameters. Parameter sensitivity, nested selection and
   independent repeated holdouts remain incomplete.
-- There is no systematic parameter-sensitivity/selection-penalty pipeline.
-  Bootstrap robustness exists as a utility but is not a complete correction
-  for strategy/parameter multiple testing or non-stationarity.
+- A parameter-sensitivity pipeline now ranks train/validation results while
+  keeping the final test holdout out of selection. It penalizes instability,
+  drawdown, insufficient samples and robustly negative train/validation
+  expectancy, and reports a moving-block bootstrap. It is not a complete
+  correction for strategy/parameter multiple testing or non-stationarity.
 - Current strategy candidates are trend/breakout and mean reversion. Desired
   price-action, liquidity-sweep, and adaptive multi-timeframe concepts are not
   all independent validated implementations. OHLCV-derived features are
@@ -79,7 +95,7 @@ or forward paper trades were recorded.
 
 ### High — portfolio and paper-engine limitations
 
-- Restart recovery is implemented locally: paper orders and checksummed engine
+- Restart recovery is implemented: paper orders and checksummed engine
   snapshots are persisted; orders, equity and daily realized P&L are reconciled
   on restore; corrupt, mismatched, or orphaned execution history fails closed.
   Per-candle decisions/cursors are committed transactionally, signal/order
@@ -115,7 +131,7 @@ or forward paper trades were recorded.
 
 ## Dependency-ranked plan
 
-1. **Paper recovery and state integrity (implemented locally; validate):**
+1. **Paper recovery and state integrity (implemented; continue hardening):**
    atomically persist order, snapshot, decision, and cursor state; reconcile
    ledgers; fail closed on uncertain baselines; prevent duplicate processing
    and concurrent local runners; cover restart and interrupted-write behavior.

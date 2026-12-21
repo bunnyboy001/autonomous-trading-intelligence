@@ -56,6 +56,24 @@ class FeatureBacktestTests(unittest.TestCase):
         high_cost = run_backtest(candles, config=BacktestConfig(fee_rate=0.002, slippage_rate=0.001))
         self.assertLessEqual(high_cost.final_equity, low_cost.final_equity + 1e-8)
 
+    def test_backtest_accepts_explicit_strategy_parameters(self):
+        default = run_backtest(sample_candles(180), "trend_breakout")
+        strict = run_backtest(
+            sample_candles(180), "trend_breakout",
+            strategy_parameters={"minimum_score": 1.0},
+        )
+        self.assertLessEqual(strict.trade_count, default.trade_count)
+        with self.assertRaisesRegex(ValueError, "Unknown strategy parameter"):
+            run_backtest(
+                sample_candles(180), "trend_breakout",
+                strategy_parameters={"unknown_parameter": 1.0},
+            )
+        with self.assertRaisesRegex(ValueError, "finite"):
+            run_backtest(
+                sample_candles(180), "trend_breakout",
+                strategy_parameters={"minimum_score": float("nan")},
+            )
+
     def test_rejects_short_history(self):
         with self.assertRaises(ValueError):
             run_backtest(sample_candles(30))

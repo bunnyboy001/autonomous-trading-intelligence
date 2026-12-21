@@ -10,6 +10,7 @@ from autonomous_trading.reporting import (
     build_chronological_report, build_report, write_json_report, write_trade_csv,
 )
 from autonomous_trading.validation import evaluate_chronological_splits
+from autonomous_trading.research import ParameterScenario, run_parameter_sensitivity
 
 
 def _candles(n):
@@ -82,6 +83,23 @@ class ReportingTests(unittest.TestCase):
                          ["train", "validation", "test"])
         self.assertEqual(report["partitions"][1]["start_index"],
                          report["partitions"][0]["end_index_exclusive"])
+        self.assertTrue(report["limitations"])
+
+    def test_sensitivity_report_marks_holdout_separate_from_selection(self):
+        result = run_parameter_sensitivity(
+            _candles(360), "trend_breakout",
+            (ParameterScenario("baseline", .70, 1.5, 2.0),),
+            minimum_trades=1,
+        )
+        from autonomous_trading.reporting import build_sensitivity_report
+        report = build_sensitivity_report(
+            result, instrument="BTCUSDT", interval="1h",
+            source_csv="data.csv", source_sha256="abc123",
+            data_quality={"candles_accepted": 360},
+        )
+        self.assertEqual(report["selection_basis"], "train_validation_only")
+        self.assertEqual(report["run_type"], "parameter_sensitivity_with_holdout")
+        self.assertIn("test", report["scenarios"][0])
         self.assertTrue(report["limitations"])
 
 

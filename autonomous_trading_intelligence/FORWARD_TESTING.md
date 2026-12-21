@@ -24,6 +24,7 @@ python -m autonomous_trading.cli download --symbol BTCUSDT --interval 1h --candl
 python -m autonomous_trading.cli backtest --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_trend.json --trades reports/BTCUSDT_trades.csv
 python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategies trend_breakout mean_reversion --folds 5 --report reports/BTCUSDT_walk_forward.json
 python -m autonomous_trading.cli split-test --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_split_test.json
+python -m autonomous_trading.cli sensitivity --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_sensitivity.json
 ```
 
 The downloader refuses empty, invalid or gapped data. Do not use `--allow-gaps` for evidence intended to support deployment decisions unless every gap has been investigated and the override is explicitly documented.
@@ -34,6 +35,18 @@ indicator warm-up; positions/equity reset between windows. The JSON report
 includes the source CSV SHA-256, partition boundaries, trades and performance
 metrics. It does not tune parameters, establish statistical significance, or
 turn the final test into profitability evidence.
+
+`sensitivity` tests the documented stop, reward and selection-threshold
+scenarios. Train and validation performance determine the ranking; the final
+test partition is evaluated only for the selected scenario after selection. A
+test repeatedly inspected while changing the research process is no longer an
+independent holdout. The robustness score
+penalizes weak worst-period returns, instability, drawdown, insufficient
+samples, and robustly negative train/validation expectancy. A moving-block
+bootstrap is reported with its confidence interval and limitations. A selected
+scenario must have trades and positive returns in both development partitions,
+at least the configured minimum combined trades, and a positive robustness
+score. Selection is a research screen, not a deployment authorization.
 
 ## Continuous forward paper testing
 

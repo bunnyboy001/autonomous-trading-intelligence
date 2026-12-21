@@ -11,7 +11,8 @@ import time
 from .backtest import BacktestConfig, run_backtest
 from .market_data import ingest_csv
 from .reporting import build_report, build_validation_report, write_json_report, write_trade_csv
-from .reporting import build_chronological_report
+from .reporting import build_chronological_report, build_sensitivity_report
+from .research import ParameterScenario, run_parameter_sensitivity
 from .validation import evaluate_chronological_splits, validate_strategy_set
 from .live_feed import CandleStore, LiveCandleCollector
 from .data_pipeline import download_binance_csv
@@ -85,6 +86,26 @@ def build_parser() -> argparse.ArgumentParser:
     split_test.add_argument("--report", default="reports/chronological_split.json")
     split_test.add_argument("--allow-gaps", action="store_true",
                             help="allow detected missing intervals (disclosed in report)")
+
+    sensitivity = sub.add_parser(
+        "sensitivity", help="test fixed strategy parameters with an untouched test holdout"
+    )
+    sensitivity.add_argument("--csv", required=True)
+    sensitivity.add_argument("--symbol", required=True)
+    sensitivity.add_argument("--interval", required=True)
+    sensitivity.add_argument("--strategy", choices=("trend_breakout", "mean_reversion"),
+                             default="trend_breakout")
+    sensitivity.add_argument("--train-fraction", type=float, default=0.60)
+    sensitivity.add_argument("--validation-fraction", type=float, default=0.20)
+    sensitivity.add_argument("--minimum-trades", type=int, default=30)
+    sensitivity.add_argument("--bootstrap-simulations", type=int, default=1000)
+    sensitivity.add_argument("--initial-equity", type=float, default=10_000.0)
+    sensitivity.add_argument("--risk-fraction", type=float, default=0.0025)
+    sensitivity.add_argument("--fee-rate", type=float, default=0.0005)
+    sensitivity.add_argument("--slippage-rate", type=float, default=0.0002)
+    sensitivity.add_argument("--report", default="reports/parameter_sensitivity.json")
+    sensitivity.add_argument("--allow-gaps", action="store_true",
+                             help="allow detected missing intervals (disclosed in report)")
 
     download = sub.add_parser("download", help="download and strictly validate historical Binance spot candles")
     download.add_argument("--symbol", required=True)
@@ -199,6 +220,44 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(json.dumps({
             "classification": report["classification"],
             "partitions": [partition["performance"] for partition in report["partitions"]],
+            "source_sha256": report["source_sha256"],
+        }, indent=2))
+        print(f"JSON report: {args.report}")
+        return 0
+
+    if args.command == "sensitivity":
+        baseline_score = 0.70 if args.strategy == "trend_breakout" else 0.72
+        baseline_stop = 1.50 if args.strategy == "trend_breakout" else 1.25
+        scenarios = (
+            ParameterScenario("conservative", baseline_score + 0.05, baseline_stop + 0.25, 2.5),
+            ParameterScenario("baseline", baseline_score, baseline_stop, 2.0),
+            ParameterScenario("wider_stop", baseline_score, baseline_stop + 0.25, 2.0),
+            ParameterScenario("higher_reward", baseline_score, baseline_stop, 2.5),
+            ParameterScenario("lower_threshold", max(0.0, baseline_score - 0.05),
+                              baseline_stop, 2.0),
+        )
+        result = run_parameter_sensitivity(
+            ingestion.candles, args.strategy, scenarios,
+            train_fraction=args.train_fraction,
+            validation_fraction=args.validation_fraction,
+            minimum_trades=args.minimum_trades,
+            bootstrap_simulations=args.bootstrap_simulations,
+            config=config,
+        )
+        report = build_sensitivity_report(
+            result, instrument=args.symbol, interval=args.interval,
+            source_csv=str(Path(args.csv)), source_sha256=sha256_file(args.csv),
+            data_quality=quality_payload,
+        )
+        write_json_report(report, args.report)
+        print(json.dumps({
+            "selected_scenario": report["selected_scenario"],
+            "selection_basis": report["selection_basis"],
+            "ranked_scenarios": [
+                (row["rank"], row["name"], row["selection_eligible"],
+                 row["robustness_score"])
+                for row in report["scenarios"]
+            ],
             "source_sha256": report["source_sha256"],
         }, indent=2))
         print(f"JSON report: {args.report}")

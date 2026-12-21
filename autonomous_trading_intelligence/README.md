@@ -199,6 +199,23 @@ python -m autonomous_trading.cli split-test \
   --strategy trend_breakout --report reports/BTCUSDT_split_test.json
 ```
 
+Parameter sensitivity uses a disjoint train/validation/test protocol rather
+than selecting on the final holdout:
+
+```bash
+python -m autonomous_trading.cli sensitivity \
+  --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h \
+  --strategy trend_breakout --report reports/BTCUSDT_sensitivity.json
+```
+
+Selection is based only on train/validation robustness, positive returns and
+trades in both periods, and a minimum 30-trade combined sample by default.
+The report adds a moving-block bootstrap for train and
+validation trades; weak returns, instability, drawdown, small samples and
+robustly negative expectancy are penalized. Only the selected scenario is
+evaluated on the final test. Repeatedly adjusting the process after observing
+the test invalidates its independence.
+
 
 ## Milestone 9: shared-capital portfolio backtesting
 

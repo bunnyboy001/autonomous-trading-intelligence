@@ -3,6 +3,7 @@
 from __future__ import annotations
 from dataclasses import dataclass
 from math import isfinite
+from typing import Mapping
 from .features import build_features
 from .market_data import Candle
 from .models import Side
@@ -93,6 +94,7 @@ def run_backtest(
     strategy_name: str = "trend_breakout",
     config: BacktestConfig = BacktestConfig(),
     start_index: int = 1,
+    strategy_parameters: Mapping[str, float] | None = None,
 ) -> BacktestResult:
     if strategy_name not in {"trend_breakout", "mean_reversion"}:
         raise ValueError("Unknown strategy")
@@ -103,6 +105,16 @@ def run_backtest(
     if not isinstance(start_index, int) or start_index < 1 or start_index >= len(candles):
         raise ValueError("start_index must be an integer within the candle range")
 
+    parameters = dict(strategy_parameters or {})
+    valid_parameters = {"minimum_score", "stop_atr_multiplier", "reward_risk"}
+    if set(parameters) - valid_parameters:
+        raise ValueError("Unknown strategy parameter")
+    if any(not isfinite(value) for value in parameters.values()):
+        raise ValueError("Strategy parameters must be finite")
+    if ("minimum_score" in parameters and not 0 <= parameters["minimum_score"] <= 1
+            or "stop_atr_multiplier" in parameters and parameters["stop_atr_multiplier"] <= 0
+            or "reward_risk" in parameters and parameters["reward_risk"] <= 0):
+        raise ValueError("Invalid strategy parameter")
     features = build_features(candles)
     equity = config.initial_equity
     peak = equity
@@ -142,8 +154,9 @@ def run_backtest(
         # Only opening prices and prior completed signals are available here.
         if position is None and i >= 1:
             signal_row = features[i - 1]
-            signal = (trend_breakout(signal_row) if strategy_name == "trend_breakout"
-                      else mean_reversion(signal_row))
+            signal = (trend_breakout(signal_row, **parameters)
+                      if strategy_name == "trend_breakout"
+                      else mean_reversion(signal_row, **parameters))
             if signal is not None and signal.reward_risk >= config.minimum_reward_risk:
                 entry_ref = bar.open
                 if signal.side is Side.LONG:

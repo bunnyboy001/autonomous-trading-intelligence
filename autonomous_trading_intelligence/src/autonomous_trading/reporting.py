@@ -221,3 +221,66 @@ def build_chronological_report(
         ],
         "limitations": list(evaluation.warnings),
     }
+
+
+def build_sensitivity_report(
+    result,
+    *,
+    instrument: str,
+    interval: str,
+    source_csv: str,
+    source_sha256: str,
+    data_quality: dict[str, Any],
+) -> dict[str, Any]:
+    """Serialize train/validation parameter selection and untouched test results."""
+    def performance(item):
+        return {
+            "initial_equity": item.initial_equity,
+            "final_equity": item.final_equity,
+            "return_pct": item.return_pct,
+            "max_drawdown_pct": item.max_drawdown_pct,
+            "trade_count": item.trade_count,
+            "win_rate_pct": item.win_rate_pct,
+            "profit_factor": item.profit_factor,
+        }
+
+    return {
+        "report_version": 1,
+        "run_type": "parameter_sensitivity_with_holdout",
+        "execution_mode": "simulation_only",
+        "instrument": instrument,
+        "interval": interval,
+        "strategy": result.strategy,
+        "source_csv": source_csv,
+        "source_sha256": source_sha256,
+        "data_quality": data_quality,
+        "selected_scenario": result.selected_scenario,
+        "selection_basis": "train_validation_only",
+        "partitions": {
+            "train": [0, result.train_end],
+            "validation": [result.train_end, result.validation_end],
+            "test": [result.validation_end, result.total_candles],
+            "end_indices_are_exclusive": True,
+        },
+        "minimum_trades": result.minimum_trades,
+        "bootstrap_simulations": result.bootstrap_simulations,
+        "backtest_config": asdict(result.config),
+        "scenarios": [
+            {
+                "name": row.scenario.name,
+                "parameters": asdict(row.scenario),
+                "rank": row.rank,
+                "selection_eligible": row.selection_eligible,
+                "robustness_score": row.robustness_score,
+                "train_validation_trades": row.train_validation_trades,
+                "train": performance(row.train),
+                "validation": performance(row.validation),
+                "test": performance(row.test) if row.test is not None else None,
+                "train_validation_statistical_robustness": asdict(
+                    row.statistical_robustness
+                ),
+            }
+            for row in result.rows
+        ],
+        "limitations": list(result.warnings),
+    }
