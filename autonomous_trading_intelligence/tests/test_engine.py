@@ -119,6 +119,31 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(blocked.accepted)
         self.assertIn("stale", blocked.message.lower())
 
+    def test_unrealized_daily_loss_latches_until_next_day(self):
+        cfg = RiskConfig(max_positions=2, max_daily_loss=0.001)
+        engine = PaperTradingEngine(self.broker, self.store, cfg, self.specs)
+        self.assertTrue(engine.consider(TradeIdea("BTC", Side.LONG, 100, 90, 120, .9)).accepted)
+        engine.update_mark("BTC", 95)
+        self.assertTrue(engine.snapshot().daily_loss_limit_reached)
+        engine.update_mark("BTC", 100)
+        self.assertTrue(engine.snapshot().daily_loss_limit_reached)
+        blocked = engine.consider(TradeIdea("ETH", Side.LONG, 100, 90, 120, .9))
+        self.assertFalse(blocked.accepted)
+        self.assertIn("Daily loss", blocked.message)
+
+    def test_open_position_at_day_roll_blocks_new_risk_for_day(self):
+        engine = self.engine
+        self.assertTrue(engine.consider(TradeIdea("BTC", Side.LONG, 100, 90, 120, .9)).accepted)
+        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+        engine._roll_day_if_needed(tomorrow)
+        self.assertTrue(engine.snapshot().daily_loss_limit_reached)
+        blocked = engine.consider(TradeIdea("ETH", Side.LONG, 100, 90, 120, .9))
+        self.assertFalse(blocked.accepted)
+        engine.on_bar("BTC", high=121, low=100, close=120)
+        self.assertTrue(engine.snapshot().daily_loss_limit_reached)
+        engine._roll_day_if_needed(tomorrow + timedelta(days=1))
+        self.assertFalse(engine.snapshot().daily_loss_limit_reached)
+
 
 if __name__ == "__main__":
     unittest.main()

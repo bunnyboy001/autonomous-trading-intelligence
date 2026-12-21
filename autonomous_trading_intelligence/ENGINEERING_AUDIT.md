@@ -39,8 +39,11 @@ current prototype for unattended paper trading.
   protected by a process lease. Rejected/no-signal decisions are not all
   persisted. Restart with any order history is deliberately blocked because
   equity, positions, peak drawdown and daily risk state are not reconstructed.
-- **Risk:** Daily loss protection uses realized rather than total marked losses.
-  Correlation checks are optional and rely on caller-supplied aligned data.
+- **Risk:** The paper engine now latches its daily-loss gate on realized or
+  marked losses, uses the lower of realized and marked equity for new risk,
+  and blocks new risk for a UTC day if a position crosses the day boundary
+  without a reliable midnight baseline. This is conservative, not recovery of
+  an actual midnight equity mark. Correlation checks are optional and rely on caller-supplied aligned data.
   Binance metadata does not yet enforce all applicable notional filters.
   Estimated costs are not a guarantee against gaps or fills.
 - **Data:** The adapter uses several Binance hosts, not independent providers.
@@ -82,8 +85,8 @@ current prototype for unattended paper trading.
    selection, sensitivity and regime analysis, robust statistics and
    multiple-testing controls. Validate with synthetic fixtures before using
    independently sourced market data.
-6. Add strategy candidates only after execution correctness; integrate marked
-   daily loss, verified contract specifications, exchange filters and reliable
+6. Add strategy candidates only after execution correctness; integrate
+   verified contract specifications, exchange filters and reliable
    correlation-aware risk. Add lint, formatting and type-check baselines.
 
 All batches require focused regression tests, the complete suite and updated

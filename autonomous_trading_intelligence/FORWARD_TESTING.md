@@ -36,6 +36,8 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 - Signals use the latest completed candle. Paper entry uses a subsequent ticker-price snapshot, not the historical candle open.
 - On the first healthy cycle the runner records a cursor and waits for a newly completed candle; it does not trade on startup history. A missing live ticker prevents an entry.
 - If more than one candle has elapsed since the cursor, processing halts for that symbol without advancing the cursor. This requires operator review; missed position exits are not reconstructed automatically.
+- The daily-loss gate latches on either realized loss or marked-equity loss and blocks further entries for the UTC day. Risk sizing uses the lower of realized and marked equity. Missing or stale marks also block new entries.
+- If an open position spans a UTC day change, no reliable midnight equity baseline exists; new entries are blocked for that day, even if the position closes. This does not replace durable risk-state recovery.
 - The OHLC bar in which an order was opened is skipped for stop/target evaluation because OHLC cannot establish whether the extreme occurred before or after the simulated fill.
 - Completed-candle processing cursors persist in SQLite to prevent duplicate decisions after a restart.
 - The SQLite file stores feed health, candles, runtime cursors and paper trade lifecycle records.

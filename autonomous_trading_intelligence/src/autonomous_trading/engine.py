@@ -71,6 +71,8 @@ class PaperTradingEngine:
         self._day = datetime.now(timezone.utc).date()
         self._start_of_day_equity = broker.equity
         self._realized_pnl_today = 0.0
+        self._daily_loss_locked = False
+        self._daily_baseline_unavailable = False
 
     def set_correlation_prices(self, closes: Mapping[str, Sequence[float]]) -> CorrelationResult:
         """Set aligned completed close histories; caller is responsible for timestamp alignment."""
@@ -82,10 +84,13 @@ class PaperTradingEngine:
         if now.tzinfo is None:
             raise ValueError("Engine timestamps must be timezone-aware")
         day = now.astimezone(timezone.utc).date()
-        if day != self._day:
+        if day > self._day:
             self._day = day
             self._start_of_day_equity = self.broker.equity
             self._realized_pnl_today = 0.0
+            self._daily_loss_locked = False
+            # There is no trustworthy midnight mark for carried positions.
+            self._daily_baseline_unavailable = bool(self.broker.open_orders)
 
     def _order_stop_risk(self, order: PaperOrder) -> float:
         spec = self.instrument_specs.get(order.symbol)
@@ -134,13 +139,16 @@ class PaperTradingEngine:
         peak = self.drawdown_guard.peak_equity or self.broker.equity
         drawdown = max(0.0, (peak - marked_equity) / peak) if peak > 0 else 1.0
         loss_limit = self.risk_config.max_daily_loss * self._start_of_day_equity
+        if (self._realized_pnl_today <= -loss_limit + 1e-9
+                or (not stale and marked_equity <= self._start_of_day_equity - loss_limit + 1e-9)):
+            self._daily_loss_locked = True
         return EngineSnapshot(
             equity=self.broker.equity,
             start_of_day_equity=self._start_of_day_equity,
             realized_pnl_today=self._realized_pnl_today,
             open_positions=len(self.broker.open_orders),
             open_risk_amount=self._open_risk(),
-            daily_loss_limit_reached=self._realized_pnl_today <= -loss_limit + 1e-9,
+            daily_loss_limit_reached=self._daily_loss_locked or self._daily_baseline_unavailable,
             drawdown_locked=self.drawdown_guard.locked,
             marked_equity=marked_equity,
             unrealized_pnl=unrealized,
@@ -158,6 +166,9 @@ class PaperTradingEngine:
         if snapshot.drawdown_locked:
             denied = RiskDecision(False, 0.0, 0.0, "Portfolio drawdown circuit breaker is locked.")
             return EngineEvent(False, denied.reason, risk_decision=denied)
+        if snapshot.daily_loss_limit_reached:
+            denied = RiskDecision(False, 0.0, 0.0, "Daily loss limit reached or daily equity baseline unavailable.")
+            return EngineEvent(False, denied.reason, risk_decision=denied)
 
         spec = self.instrument_specs.get(idea.symbol)
         if spec is None:
@@ -166,7 +177,7 @@ class PaperTradingEngine:
             return EngineEvent(False, denied.reason, risk_decision=denied)
 
         portfolio = PortfolioSnapshot(
-            equity=snapshot.equity,
+            equity=min(snapshot.equity, snapshot.marked_equity),
             start_of_day_equity=snapshot.start_of_day_equity,
             realized_pnl_today=snapshot.realized_pnl_today,
             open_risk_amount=snapshot.open_risk_amount,
@@ -177,7 +188,7 @@ class PaperTradingEngine:
             return EngineEvent(False, base_decision.reason, risk_decision=base_decision)
 
         sized = size_position(
-            equity=snapshot.equity,
+            equity=min(snapshot.equity, snapshot.marked_equity),
             risk_fraction=self.risk_config.risk_per_trade,
             entry=idea.entry, stop=idea.stop, spec=spec,
         )
@@ -186,7 +197,7 @@ class PaperTradingEngine:
             return EngineEvent(False, sized.reason, risk_decision=denied)
 
         proposed_risk = snapshot.open_risk_amount + sized.estimated_total_loss_at_stop
-        total_limit = snapshot.equity * self.risk_config.max_open_risk
+        total_limit = min(snapshot.equity, snapshot.marked_equity) * self.risk_config.max_open_risk
         if proposed_risk > total_limit + 1e-8:
             denied = RiskDecision(False, 0.0, 0.0, "Total portfolio risk including estimated costs exceeded.")
             return EngineEvent(False, denied.reason, risk_decision=denied)
@@ -239,6 +250,9 @@ class PaperTradingEngine:
         marked_equity, _, stale = self._mark_state(observed_at)
         if not stale:
             self.drawdown_guard.update(marked_equity)
+            loss_limit = self.risk_config.max_daily_loss * self._start_of_day_equity
+            if marked_equity <= self._start_of_day_equity - loss_limit + 1e-9:
+                self._daily_loss_locked = True
 
     def on_bar(
         self, symbol: str, high: float, low: float, close: float,
@@ -262,4 +276,7 @@ class PaperTradingEngine:
         marked_equity, _, stale = self._mark_state(observed_at)
         if not stale:
             self.drawdown_guard.update(marked_equity)
+            loss_limit = self.risk_config.max_daily_loss * self._start_of_day_equity
+            if marked_equity <= self._start_of_day_equity - loss_limit + 1e-9:
+                self._daily_loss_locked = True
         return closed

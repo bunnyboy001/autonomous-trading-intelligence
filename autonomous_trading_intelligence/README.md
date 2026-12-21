@@ -582,4 +582,8 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 
 The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It refuses to restart a database with any paper order history until full broker-state recovery exists. Live orders remain impossible through this codebase.
 
+The paper engine latches its daily-loss gate on realized or marked losses. If a
+position spans a UTC day change, new entries are blocked for that day because
+the engine cannot establish a reliable midnight equity baseline.
+
 Synthetic pipeline smoke tests are retained under `research_runs/`. The original run predates execution fixes; the corrected run is in `synthetic_event_order_2026-12-21/`. Neither is real-market evidence. Actual live-feed health and real-market backtest results remain unverified here.
