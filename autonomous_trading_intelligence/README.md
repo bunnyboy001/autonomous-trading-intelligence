@@ -606,7 +606,7 @@ python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
 ```
 
-The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It restores paper positions and risk state from a checksummed snapshot reconciled with the order ledger, but blocks new risk until open-position marks are refreshed. Concurrent local runners are rejected. Live orders remain impossible through this codebase. Latest verification: 150 tests and 15 subtests passed; this does not establish live connectivity or strategy performance.
+The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It restores paper positions and risk state from a checksummed snapshot reconciled with the order ledger, but blocks new risk until open-position marks are refreshed. Concurrent local runners are rejected. Live orders remain impossible through this codebase. Passing software tests does not establish live connectivity or strategy performance.
 
 The paper engine latches its daily-loss gate on realized or marked losses. If a
 position spans a UTC day change, new entries are blocked for that day because
