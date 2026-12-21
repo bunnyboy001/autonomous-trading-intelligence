@@ -11,10 +11,12 @@ import time
 from .backtest import BacktestConfig, run_backtest
 from .market_data import ingest_csv
 from .reporting import build_report, build_validation_report, write_json_report, write_trade_csv
-from .validation import validate_strategy_set
+from .reporting import build_chronological_report
+from .validation import evaluate_chronological_splits, validate_strategy_set
 from .live_feed import CandleStore, LiveCandleCollector
 from .data_pipeline import download_binance_csv
 from .paper_runtime import build_binance_paper_runtime
+from .dataset_quality import sha256_file
 
 
 INTERVAL_SECONDS = {
@@ -66,6 +68,24 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--allow-gaps", action="store_true",
                           help="allow detected missing intervals (disclosed in report)")
 
+    split_test = sub.add_parser(
+        "split-test", help="evaluate fixed strategy rules on chronological train/validation/test windows"
+    )
+    split_test.add_argument("--csv", required=True, help="OHLCV CSV input")
+    split_test.add_argument("--symbol", required=True, help="instrument label, e.g. BTCUSDT")
+    split_test.add_argument("--interval", required=True, help="bar interval, e.g. 1h")
+    split_test.add_argument("--strategy", choices=("trend_breakout", "mean_reversion"),
+                            default="trend_breakout")
+    split_test.add_argument("--train-fraction", type=float, default=0.60)
+    split_test.add_argument("--validation-fraction", type=float, default=0.20)
+    split_test.add_argument("--initial-equity", type=float, default=10_000.0)
+    split_test.add_argument("--risk-fraction", type=float, default=0.0025)
+    split_test.add_argument("--fee-rate", type=float, default=0.0005)
+    split_test.add_argument("--slippage-rate", type=float, default=0.0002)
+    split_test.add_argument("--report", default="reports/chronological_split.json")
+    split_test.add_argument("--allow-gaps", action="store_true",
+                            help="allow detected missing intervals (disclosed in report)")
+
     download = sub.add_parser("download", help="download and strictly validate historical Binance spot candles")
     download.add_argument("--symbol", required=True)
     download.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
@@ -112,14 +132,17 @@ def run_cli(argv: list[str] | None = None) -> int:
             args.db, args.symbols, args.starting_equity, args.interval,
             args.fee_rate, args.slippage_rate,
         )
-        cycle_count = 0
-        while args.cycles == 0 or cycle_count < args.cycles:
-            result = runtime.run_once()
-            print(json.dumps(asdict(result), indent=2, default=str), flush=True)
-            cycle_count += 1
-            if args.cycles == 0 or cycle_count < args.cycles:
-                time.sleep(args.poll_seconds)
-        print(f"Paper-only SQLite store: {args.db}", flush=True)
+        try:
+            cycle_count = 0
+            while args.cycles == 0 or cycle_count < args.cycles:
+                result = runtime.run_once()
+                print(json.dumps(asdict(result), indent=2, default=str), flush=True)
+                cycle_count += 1
+                if args.cycles == 0 or cycle_count < args.cycles:
+                    time.sleep(args.poll_seconds)
+            print(f"Paper-only SQLite store: {args.db}", flush=True)
+        finally:
+            runtime.close()
         return 0
 
     if args.command == "collect":
@@ -159,6 +182,27 @@ def run_cli(argv: list[str] | None = None) -> int:
         "gap_override_used": bool(args.allow_gaps and quality.gaps_detected),
         "errors": list(quality.errors),
     }
+
+    if args.command == "split-test":
+        evaluation = evaluate_chronological_splits(
+            ingestion.candles, args.strategy,
+            train_fraction=args.train_fraction,
+            validation_fraction=args.validation_fraction,
+            config=config,
+        )
+        report = build_chronological_report(
+            evaluation, instrument=args.symbol, interval=args.interval,
+            source_csv=str(Path(args.csv)), source_sha256=sha256_file(args.csv),
+            data_quality=quality_payload,
+        )
+        write_json_report(report, args.report)
+        print(json.dumps({
+            "classification": report["classification"],
+            "partitions": [partition["performance"] for partition in report["partitions"]],
+            "source_sha256": report["source_sha256"],
+        }, indent=2))
+        print(f"JSON report: {args.report}")
+        return 0
 
     if args.command == "backtest":
         result = run_backtest(ingestion.candles, args.strategy, config)

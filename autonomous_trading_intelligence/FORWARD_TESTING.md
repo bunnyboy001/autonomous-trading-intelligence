@@ -2,7 +2,10 @@
 
 ## Data sources
 
-The Binance adapter is read-only. It tries these public REST hosts in order:
+The Binance adapter is read-only. It tries these public REST hosts in order
+with at most two attempts per host for transient network, rate-limit and server
+errors; exponential backoff and numeric `Retry-After` delays are capped at two
+seconds:
 
 1. `https://data-api.binance.vision`
 2. `https://api.binance.com`
@@ -20,9 +23,17 @@ python -m pip install -e .
 python -m autonomous_trading.cli download --symbol BTCUSDT --interval 1h --candles 5000 --output data/raw/BTCUSDT_1h.csv
 python -m autonomous_trading.cli backtest --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_trend.json --trades reports/BTCUSDT_trades.csv
 python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategies trend_breakout mean_reversion --folds 5 --report reports/BTCUSDT_walk_forward.json
+python -m autonomous_trading.cli split-test --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_split_test.json
 ```
 
 The downloader refuses empty, invalid or gapped data. Do not use `--allow-gaps` for evidence intended to support deployment decisions unless every gap has been investigated and the override is explicitly documented.
+
+`split-test` evaluates fixed strategy rules on disjoint chronological train,
+validation and final test windows. Earlier candles are used only for causal
+indicator warm-up; positions/equity reset between windows. The JSON report
+includes the source CSV SHA-256, partition boundaries, trades and performance
+metrics. It does not tune parameters, establish statistical significance, or
+turn the final test into profitability evidence.
 
 ## Continuous forward paper testing
 
@@ -37,12 +48,13 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 - On the first healthy cycle the runner records a cursor and waits for a newly completed candle; it does not trade on startup history. A missing live ticker prevents an entry.
 - If more than one candle has elapsed since the cursor, processing halts for that symbol without advancing the cursor. This requires operator review; missed position exits are not reconstructed automatically.
 - The daily-loss gate latches on either realized loss or marked-equity loss and blocks further entries for the UTC day. Risk sizing uses the lower of realized and marked equity. Missing or stale marks also block new entries.
-- If an open position spans a UTC day change, no reliable midnight equity baseline exists; new entries are blocked for that day, even if the position closes. This does not replace durable risk-state recovery.
+- If an open position spans a UTC day change, no reliable midnight equity baseline exists; new entries are blocked for that day, even if the position closes. This conservative lockout is persisted and survives process restarts.
 - The OHLC bar in which an order was opened is skipped for stop/target evaluation because OHLC cannot establish whether the extreme occurred before or after the simulated fill.
 - Completed-candle processing cursors persist in SQLite to prevent duplicate decisions after a restart.
-- The SQLite file stores feed health, candles, runtime cursors and paper trade lifecycle records.
+- The SQLite file stores feed health, candles, runtime cursors, idempotent decision records, paper trade lifecycle records and a checksummed engine/risk snapshot. Each final candle checkpoint atomically commits the order ledger, engine snapshot, decision and cursor. A new order and its snapshot are also persisted immediately before that checkpoint; if interrupted in between, recovery restores the open order and old cursor, and idempotency prevents a duplicate. Startup reconciles account equity and daily realized P&L against the order ledger and refuses configuration mismatches, orphaned history or corrupt state.
 - The collector checks candle completion, UTC interval alignment, OHLCV values and contiguous timestamps, including the boundary with stored candles. It rejects revised completed candles and records an unhealthy feed rather than silently accepting a gap or conflicting history; resolving such cases requires operator review.
-- Until full broker equity, daily-loss and drawdown recovery is implemented, the runner refuses to restart a database containing **any** paper order history, including closed positions. This prevents silently resetting the account and its risk controls; use a new database only when intentionally starting a separate paper experiment.
+- Restart recovery restores open orders, account balance, daily-loss baseline/lock, realized daily P&L and drawdown peak/lock. Persisted marks are never trusted after restart; open positions require fresh live ticker marks before new risk is allowed. Existing order history without a valid matching engine snapshot fails closed.
+- A SQLite process lock prevents concurrent local paper runners. A lock from another host cannot be safely reclaimed automatically and requires operator investigation.
 - No real orders are submitted. This is a paper-only forward research process.
 
 ## Important market limitations
@@ -51,4 +63,4 @@ This connector covers Binance spot crypto only. It does not provide XAUUSD/physi
 
 ## Evidence standard
 
-A live feed is considered connected only when a real collection cycle reports healthy data and recent timestamps. A forward test is considered started only after the paper-run process is running on an internet-connected machine and storing subsequent cycles. This chat's execution environment currently cannot resolve external DNS, so its own live-feed attempt failed; mocked tests and synthetic backtests are not live-data verification.
+A live feed is considered connected only when a real collection cycle reports healthy data and recent timestamps. A forward test is considered started only after the paper-run process is running on an internet-connected machine and storing subsequent cycles. The latest diagnostic could not resolve DNS for any configured Binance host, and HTTPS requests returned HTTP 000 before connecting. This diagnoses the current environment's resolver/network path, not Binance availability. Mocked tests and synthetic backtests are not live-data verification.

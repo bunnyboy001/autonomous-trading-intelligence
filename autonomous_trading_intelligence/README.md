@@ -1,13 +1,19 @@
 # Autonomous Trading Intelligence
 
-A zero-cost-first, paper-only research and execution project. This first milestone establishes a tested safety and decision foundation. It does **not** connect to a broker, submit orders, or claim profitability.
+A zero-cost-first, paper-only research project. It includes public Binance spot
+market-data collection, OHLCV validation, two rule-based research strategies,
+historical simulation, chronological validation, and restartable simulated
+paper execution. It does **not** connect to a trading account, submit live
+orders, or claim profitability.
 
 ## Current scope
-- Deterministic risk sizing from account equity, risk fraction, entry, stop, and contract point value.
-- Portfolio-level exposure and daily-loss guardrails.
-- A simple, transparent signal scoring interface.
-- Configuration with conservative paper defaults.
-- Unit tests for core safety logic.
+- Public, unauthenticated Binance spot market data for crypto only.
+- Validated candle storage, historical CSV ingestion, and checksum manifests.
+- Trend-breakout and mean-reversion research rules with causal OHLCV features.
+- Cost-aware paper backtests, walk-forward folds, and fixed-rule chronological
+  train/validation/test screening.
+- Restart recovery, idempotent signal processing, and portfolio risk controls
+  for simulated paper orders.
 
 ## Important
 - Paper mode only. Live execution is intentionally absent.
@@ -17,33 +23,21 @@ A zero-cost-first, paper-only research and execution project. This first milesto
 
 ## Requirements
 - Python 3.11+
-- No third-party packages required for this milestone.
+- Runtime uses the Python standard library; pytest is needed for tests.
 
-## Run
+## Test
 ```bash
-python -m unittest discover -s tests -v
+python -m pytest -q
 ```
 
-## Next milestones
-1. Historical OHLCV ingestion and data-quality checks. **Implemented in Milestone 2.**
-2. Feature engineering and regime classification.
-3. Strategy modules and walk-forward backtesting.
-4. Paper execution adapter with order lifecycle simulation.
-5. Reporting and monitoring.
-6. Only after evidence: evaluate a reliable always-on runtime.
+See [FORWARD_TESTING.md](FORWARD_TESTING.md) for historical-data, split-test,
+walk-forward and live-data paper-only commands. See
+[ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for verified limitations and
+remaining implementation priorities.
 
 ## Project structure
-```text
-src/autonomous_trading/
-  __init__.py
-  config.py
-  models.py
-  risk.py
-  scoring.py
-tests/
-  test_risk.py
-  test_scoring.py
-```
+The implementation is under `src/autonomous_trading/`, with focused tests in
+`tests/`, and synthetic-only research examples in `research_runs/`.
 
 
 ## Milestone 2: historical data ingestion
@@ -112,30 +106,29 @@ using it for final performance claims.
   assumes the stop occurred first.
 
 This is an execution simulation primitive, not a continuously running bot.
-It does not yet perform portfolio-level orchestration, exchange-specific
-contract conversion, funding, partial fills, or latency modelling.
+The integrated paper runtime and portfolio backtester are documented below.
+The primitive still does not model funding, partial fills, or latency.
 
 
 ## Milestone 6: integrated paper trading orchestration
 
-`engine.py` now coordinates the risk manager, in-memory paper broker and
-SQLite audit store. It checks daily realized loss, maximum open positions,
-and aggregate open stop-risk before opening a simulated position. Closed
-paper trades are persisted and their net P/L contributes to the daily loss
-guard.
+`engine.py` coordinates the risk manager, paper broker and SQLite audit store.
+It checks realized/marked daily loss, maximum open positions, and aggregate
+open stop-risk before opening a simulated position. Checksummed snapshots,
+order-ledger reconciliation, persisted decisions/cursors, and a local
+single-runner lock support fail-closed restart recovery.
 
-Limitations: daily accounting currently uses UTC calendar days; portfolio
-risk uses price-distance times quantity and assumes a point value of 1 unless
-the caller supplies a verified instrument-specific point value. There is no
-live execution path. A production-quality engine still needs market-specific
-contract metadata, spread/funding modelling, persistent recovery of open
-positions, and real-time data integration.
+Limitations: daily accounting uses UTC calendar days and blocks new risk after
+a carried position crosses midnight without a trustworthy baseline. Portfolio
+risk depends on explicit instrument specifications. There is no live execution
+path. Restarted open positions remain stale until fresh ticker data arrives.
 
 
 ## Milestone 7: public crypto market-data adapter
 
 - `providers.py` implements a read-only Binance public spot kline adapter.
-  It uses only the public market-data endpoint and requires no API key.
+  It uses only public market-data endpoints and requires no API key; transient
+  failures get bounded retries and endpoint fallback.
 - `data_pipeline.py` downloads historical candles into validated OHLCV CSV.
 - No account, trading, wallet, or private endpoints are implemented.
 
@@ -185,17 +178,26 @@ python -m autonomous_trading.cli backtest \
 
 Available strategies: `trend_breakout`, `mean_reversion`.
 Available interval labels include `1m`, `5m`, `15m`, `1h`, `4h`, `1d`, and `1w`.
-The CLI does not automatically download data. Use the Milestone 7 public data
-adapter in an internet-connected Python environment, inspect the resulting
-CSV and then run the backtest command.
+The CLI does not automatically download data. Use the `download` command in an
+internet-connected Python environment, inspect the resulting CSV and manifest,
+then run a backtest or evaluation command.
 
 The report contains instrument and interval labels, data-quality counts,
 initial/final equity, net profit, return, maximum drawdown, trade count, win
 rate, profit factor and a trade ledger. These are historical simulation
-statistics only. They are not proof of future profitability. Current
-backtesting remains single-position, OHLCV-based and uses fixed strategy
-parameters; portfolio-level multi-strategy simulation and robust walk-forward
-capital continuity remain future work.
+statistics only. They are not proof of future profitability. The single-market
+backtest is OHLCV-based and uses fixed strategy parameters. A separate
+`split-test` command reports fixed-rule chronological train, validation and
+test partitions with a source checksum; it does not fit parameters or establish
+statistical significance. The portfolio backtest is separately documented
+below.
+
+Example chronological split report:
+```bash
+python -m autonomous_trading.cli split-test \
+  --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h \
+  --strategy trend_breakout --report reports/BTCUSDT_split_test.json
+```
 
 
 ## Milestone 9: shared-capital portfolio backtesting
@@ -407,7 +409,11 @@ The paper engine now uses each instrument's fee and slippage assumptions as the 
 
 Open-position risk now includes stop-distance exposure plus estimated round-trip fees and slippage. The engine also maintains mark-to-market equity using the latest supplied completed close, estimates exit costs, reports unrealized P&L and drawdown, and latches the drawdown guard when marked equity breaches the configured threshold. Missing or stale marks for open positions block additional entries. The default mark freshness window is five minutes and can be configured.
 
-These are still estimates. The engine does not yet model gaps through stops, partial fills, spread dynamics, liquidation, margin or market impact. Mark-to-market safety depends on the caller supplying timely, correctly timestamped completed bars. A stale feed is treated as a reason to stop adding risk, not as a price forecast.
+These are still estimates. Backtest and paper fills now account for adverse
+gaps through stops, but gaps can exceed the planned risk budget. Partial fills,
+spread dynamics, liquidation, margin and market impact are not modelled.
+Mark-to-market safety depends on timely, correctly timestamped prices. A stale
+feed blocks new risk; it is not a price forecast.
 
 ## Milestone 18: dataset provenance and readiness gate
 
@@ -522,8 +528,8 @@ Runtime behaviour:
 - Processes only healthy completed-candle feed cycles.
 - Requires an explicit `InstrumentSpec` for every configured symbol; missing
   metadata fails closed rather than guessing contract sizing.
-- Evaluates a signal on the preceding completed candle and shifts the entry to
-  the next candle's open, avoiding same-close signal/entry look-ahead.
+- Evaluates the latest completed candle and uses a subsequent live ticker
+  snapshot for paper entry, avoiding same-close signal/entry look-ahead.
 - Manages existing paper positions with the newly completed candle before
   evaluating the next candidate.
 - Avoids processing the same completed candle twice during a runtime session.
@@ -556,12 +562,12 @@ while True:
 ```
 
 The values above are illustrative only and must be checked against current
-exchange metadata; they are not a verified recommendation. The runtime uses
-an in-memory paper broker, so open positions are not restored after a process
-restart. SQLite stores candle and trade audit records, but this milestone does
-not yet provide broker-state recovery, a supervised always-on service, alerts,
-or a live execution adapter. It remains paper-only. This environment cannot
-resolve external hosts, so no real-time network feed was verified here.
+exchange metadata; they are not a verified recommendation. The runtime
+restores paper positions and risk state from a checksummed SQLite snapshot
+reconciled against the order ledger. It remains paper-only and does not provide
+a supervised always-on service, alerts, or a live execution adapter. DNS
+resolution for the configured public market-data hosts failed in the latest
+environment probe, so no live market response was verified.
 
 Run the current test suite with `python -m pytest -q`. Historical milestone test counts are not current evidence.
 
@@ -580,7 +586,7 @@ python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
 ```
 
-The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It refuses to restart a database with any paper order history until full broker-state recovery exists. Live orders remain impossible through this codebase.
+The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It restores paper positions and risk state from a checksummed snapshot reconciled with the order ledger, but blocks new risk until open-position marks are refreshed. Concurrent local runners are rejected. Live orders remain impossible through this codebase. Latest verification: 150 tests and 15 subtests passed; this does not establish live connectivity or strategy performance.
 
 The paper engine latches its daily-loss gate on realized or marked losses. If a
 position spans a UTC day change, new entries are blocked for that day because

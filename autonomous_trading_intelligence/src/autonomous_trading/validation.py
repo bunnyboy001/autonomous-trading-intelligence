@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from statistics import median
 
 from .backtest import BacktestConfig, BacktestResult, run_backtest
@@ -31,6 +32,93 @@ class StrategyValidation:
     total_trades: int
     aggregate_profit_factor: float
     classification: str
+
+
+@dataclass(frozen=True)
+class ChronologicalPartition:
+    name: str
+    start_index: int
+    end_index: int
+    first_candle_timestamp: str
+    last_candle_timestamp: str
+    result: BacktestResult
+
+
+@dataclass(frozen=True)
+class ChronologicalEvaluation:
+    strategy: str
+    train_fraction: float
+    validation_fraction: float
+    partitions: tuple[ChronologicalPartition, ...]
+    classification: str
+    warnings: tuple[str, ...]
+
+
+def evaluate_chronological_splits(
+    candles: tuple[Candle, ...] | list[Candle],
+    strategy_name: str = "trend_breakout",
+    *,
+    train_fraction: float = 0.60,
+    validation_fraction: float = 0.20,
+    config: BacktestConfig = BacktestConfig(),
+) -> ChronologicalEvaluation:
+    """Evaluate fixed rules on disjoint train, validation and final test windows.
+
+    Earlier bars are retained only as causal feature warm-up for later windows;
+    positions and P/L are reset at each boundary. No parameters are fit or
+    selected by this function.
+    """
+    if strategy_name not in {"trend_breakout", "mean_reversion"}:
+        raise ValueError("Unknown strategy")
+    if (not isfinite(train_fraction) or not isfinite(validation_fraction)
+            or train_fraction <= 0 or validation_fraction <= 0
+            or train_fraction + validation_fraction >= 1):
+        raise ValueError("Train and validation fractions must be positive and sum to less than one")
+    if len(candles) < 180:
+        raise ValueError("At least 180 candles are required for three 60-candle partitions")
+    if any(a.timestamp >= b.timestamp for a, b in zip(candles, candles[1:])):
+        raise ValueError("Candles must be strictly chronological and unique")
+
+    train_end = int(len(candles) * train_fraction)
+    validation_end = int(len(candles) * (train_fraction + validation_fraction))
+    boundaries = (0, train_end, validation_end, len(candles))
+    if any(right - left < 60 for left, right in zip(boundaries, boundaries[1:])):
+        raise ValueError("Each chronological partition must contain at least 60 candles")
+
+    partitions = (
+        ChronologicalPartition(
+            "train", 0, train_end,
+            candles[0].timestamp.isoformat(), candles[train_end - 1].timestamp.isoformat(),
+            run_backtest(candles[:train_end], strategy_name, config, start_index=1),
+        ),
+        ChronologicalPartition(
+            "validation", train_end, validation_end,
+            candles[train_end].timestamp.isoformat(),
+            candles[validation_end - 1].timestamp.isoformat(),
+            run_backtest(candles[:validation_end], strategy_name, config,
+                         start_index=train_end),
+        ),
+        ChronologicalPartition(
+            "test", validation_end, len(candles),
+            candles[validation_end].timestamp.isoformat(),
+            candles[-1].timestamp.isoformat(),
+            run_backtest(candles, strategy_name, config, start_index=validation_end),
+        ),
+    )
+    classification = (
+        "insufficient_test_trades" if partitions[-1].result.trade_count < 10
+        else "out_of_sample_screen_only"
+    )
+    return ChronologicalEvaluation(
+        strategy_name, train_fraction, validation_fraction, partitions,
+        classification,
+        (
+            "Rules and parameters are fixed; no training-based parameter selection is performed.",
+            "Validation and test windows use preceding candles only for causal indicator warm-up.",
+            "Each partition starts with fresh simulated equity; results are not one compounded account.",
+            "The test partition is a single holdout screen, not proof of statistical significance or future profitability.",
+        ),
+    )
 
 
 def walk_forward(

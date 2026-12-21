@@ -31,6 +31,18 @@ class FeatureBacktestTests(unittest.TestCase):
         # Prior breakout high excludes current candle.
         self.assertLess(rows[-1].prior_high, candles[-1].high)
 
+    def test_future_candle_mutation_cannot_change_prior_features(self):
+        original = sample_candles()
+        changed = list(original)
+        last = changed[-1]
+        changed[-1] = Candle(
+            last.timestamp, last.open, last.high * 1.5, last.low * 0.5,
+            last.close * 1.25, last.volume * 2,
+        )
+        original_features = build_features(original)
+        changed_features = build_features(changed)
+        self.assertEqual(original_features[:-1], changed_features[:-1])
+
     def test_backtest_returns_valid_metrics(self):
         result = run_backtest(sample_candles(), "trend_breakout")
         self.assertGreaterEqual(result.trade_count, 0)

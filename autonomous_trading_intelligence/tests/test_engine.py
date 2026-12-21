@@ -120,8 +120,9 @@ class EngineTests(unittest.TestCase):
         self.assertIn("stale", blocked.message.lower())
 
     def test_unrealized_daily_loss_latches_until_next_day(self):
+        store = TradeStore(Path(self.tmp.name) / "unrealized.sqlite")
         cfg = RiskConfig(max_positions=2, max_daily_loss=0.001)
-        engine = PaperTradingEngine(self.broker, self.store, cfg, self.specs)
+        engine = PaperTradingEngine(self.broker, store, cfg, self.specs)
         self.assertTrue(engine.consider(TradeIdea("BTC", Side.LONG, 100, 90, 120, .9)).accepted)
         engine.update_mark("BTC", 95)
         self.assertTrue(engine.snapshot().daily_loss_limit_reached)

@@ -56,6 +56,7 @@ class PaperMarketRuntime:
         history_limit: int = 500,
         minimum_history: int = 80,
         spot_long_only: bool = True,
+        owns_lock: bool = False,
     ):
         self.collector = collector
         self.candle_store = candle_store
@@ -69,11 +70,19 @@ class PaperMarketRuntime:
         self.history_limit = history_limit
         self.minimum_history = minimum_history
         self.spot_long_only = spot_long_only
+        self.owns_lock = owns_lock
         self._last_processed: dict[str, datetime] = {
             symbol: cursor.astimezone(timezone.utc)
             for symbol in self.symbols
             if (cursor := self.candle_store.get_runtime_cursor(symbol, self.interval)) is not None
         }
+        self.trade_store = self.engine.store
+
+    def close(self) -> None:
+        """Release the single-process runtime lock after a clean shutdown."""
+        if self.owns_lock:
+            self.trade_store.release_runtime_lock()
+            self.owns_lock = False
 
     def _current_price(self, symbol: str) -> float:
         provider = self.collector.provider
@@ -119,8 +128,10 @@ class PaperMarketRuntime:
             open_for_symbol = [o for o in self.engine.broker.open_orders if o.symbol == symbol]
 
             if previous is None:
+                self.engine.persist_runtime_state(
+                    cursor=(symbol, self.interval, latest_utc.isoformat())
+                )
                 self._last_processed[symbol] = latest_utc
-                self.candle_store.set_runtime_cursor(symbol, self.interval, latest_utc)
                 results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "initialized; awaiting a newly completed candle"))
                 continue
 
@@ -143,6 +154,14 @@ class PaperMarketRuntime:
                     "missed_candles; processing halted for operator review",
                 ))
                 continue
+            signal_key = f"{symbol}|{self.interval}|{latest_utc.isoformat()}"
+            existing_decision = self.trade_store.get_decision(signal_key)
+            if existing_decision is not None:
+                results.append(RuntimeSymbolResult(
+                    symbol, latest_utc.isoformat(),
+                    "decision_already_persisted_without_matching_cursor; operator review required",
+                ))
+                continue
 
             # Process only bars that began after an order was opened. The broker
             # skips the partial entry candle because OHLC cannot reveal intrabar order.
@@ -150,9 +169,6 @@ class PaperMarketRuntime:
                 symbol, latest.high, latest.low, latest.close,
                 timestamp=latest.timestamp, open_price=latest.open,
             )
-            self._last_processed[symbol] = latest_utc
-            self.candle_store.set_runtime_cursor(symbol, self.interval, latest_utc)
-
             features = build_features(list(candles))
             signal_row = features[-1]
             decision = make_decision(symbol, signal_row)
@@ -191,7 +207,10 @@ class PaperMarketRuntime:
                                 rationale=(prior_idea.rationale +
                                            " Signal used completed candle; paper fill uses subsequent live ticker snapshot."),
                             )
-                            event = self.engine.consider(idea)
+                            event = self.engine.consider(
+                                idea, strategy=decision.selected_strategy or "unknown",
+                                signal_key=signal_key,
+                            )
                             message = event.message
                             self.engine.update_mark(symbol, entry, self.collector.clock())
             # on_bar marks the completed candle close; refresh again to the
@@ -203,6 +222,31 @@ class PaperMarketRuntime:
                 except Exception:
                     pass  # stale-mark guard blocks additional risk until recovered
 
+            order_id = event.order.order_id if event and event.order else None
+            outcome = (
+                "accepted" if event and event.accepted else
+                "rejected" if event else
+                "no_signal" if decision.idea is None else "skipped"
+            )
+            decision_record = {
+                "signal_key": signal_key,
+                "symbol": symbol,
+                "interval": self.interval,
+                "candle_timestamp": latest_utc.isoformat(),
+                "regime": decision.regime,
+                "strategy": decision.selected_strategy,
+                "side": decision.idea.side.value if decision.idea else None,
+                "score": decision.quality_score if decision.idea else None,
+                "outcome": outcome,
+                "reason": message,
+                "order_id": order_id,
+                "recorded_at": self.collector.clock().astimezone(timezone.utc).isoformat(),
+            }
+            self.engine.persist_runtime_state(
+                cursor=(symbol, self.interval, latest_utc.isoformat()),
+                decision=decision_record,
+            )
+            self._last_processed[symbol] = latest_utc
             results.append(RuntimeSymbolResult(
                 symbol, latest_utc.isoformat(), message, decision.regime,
                 event, tuple(order.order_id for order in closed),
@@ -231,17 +275,17 @@ def build_paper_runtime(
         raise ValueError(f"Explicit instrument specifications required for: {', '.join(sorted(missing))}")
     candle_store = CandleStore(database_path)
     trade_store = TradeStore(database_path)
-    existing_orders = trade_store.list_orders()
-    if existing_orders:
-        raise RuntimeError(
-            "Paper order history exists in this database from an earlier process. "
-            "Restart is fail-closed until broker and risk-state recovery is implemented; "
-            "use a fresh database only if you intentionally abandon that paper run."
+    trade_store.acquire_runtime_lock(datetime.now(timezone.utc).isoformat())
+    try:
+        broker = PaperBroker(starting_equity=starting_equity)
+        engine = PaperTradingEngine(broker, trade_store, instrument_specs=instrument_specs)
+        collector = LiveCandleCollector(candle_store, provider=provider)
+        return PaperMarketRuntime(
+            collector, candle_store, engine, symbols, interval=interval, owns_lock=True
         )
-    broker = PaperBroker(starting_equity=starting_equity)
-    engine = PaperTradingEngine(broker, trade_store, instrument_specs=instrument_specs)
-    collector = LiveCandleCollector(candle_store, provider=provider)
-    return PaperMarketRuntime(collector, candle_store, engine, symbols, interval=interval)
+    except Exception:
+        trade_store.release_runtime_lock()
+        raise
 
 
 def build_binance_paper_runtime(

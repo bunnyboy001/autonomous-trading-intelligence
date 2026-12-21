@@ -5,7 +5,9 @@ from autonomous_trading.market_data import Candle
 from autonomous_trading.features import build_features
 from autonomous_trading.regime import classify_regime
 from autonomous_trading.decision import make_decision
-from autonomous_trading.validation import walk_forward, validate_strategy_set
+from autonomous_trading.validation import (
+    evaluate_chronological_splits, walk_forward, validate_strategy_set,
+)
 
 
 def candles(n=360):
@@ -72,6 +74,36 @@ class DecisionValidationTests(unittest.TestCase):
     def test_walk_forward_rejects_too_little_data(self):
         with self.assertRaises(ValueError):
             walk_forward(candles(100), folds=3)
+
+    def test_train_validation_test_partitions_are_disjoint_and_causal(self):
+        rows = candles(360)
+        result = evaluate_chronological_splits(rows, "trend_breakout")
+        train, validation, test = result.partitions
+        self.assertEqual((train.start_index, train.end_index), (0, validation.start_index))
+        self.assertEqual(validation.end_index, test.start_index)
+        self.assertEqual(test.end_index, len(rows))
+        for partition, start, end in (
+            (train, 0, validation.start_index),
+            (validation, validation.start_index, test.start_index),
+            (test, test.start_index, len(rows)),
+        ):
+            for trade in partition.result.trades:
+                timestamp_indices = {
+                    candle.timestamp.isoformat(): index
+                    for index, candle in enumerate(rows)
+                }
+                self.assertGreaterEqual(timestamp_indices[trade.entry_time], start)
+                self.assertLess(timestamp_indices[trade.entry_time], end)
+        self.assertIn(result.classification, {
+            "insufficient_test_trades", "out_of_sample_screen_only"
+        })
+
+    def test_chronological_split_rejects_short_or_invalid_fraction_data(self):
+        with self.assertRaisesRegex(ValueError, "180 candles"):
+            evaluate_chronological_splits(candles(179))
+        with self.assertRaisesRegex(ValueError, "fractions"):
+            evaluate_chronological_splits(candles(360), train_fraction=.8,
+                                          validation_fraction=.3)
 
 
     def test_decision_exposes_candidate_assessments(self):

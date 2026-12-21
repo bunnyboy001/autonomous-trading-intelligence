@@ -1,10 +1,28 @@
 import json
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from autonomous_trading.backtest import BacktestResult
-from autonomous_trading.reporting import build_report, write_json_report, write_trade_csv
+from autonomous_trading.market_data import Candle
+from autonomous_trading.reporting import (
+    build_chronological_report, build_report, write_json_report, write_trade_csv,
+)
+from autonomous_trading.validation import evaluate_chronological_splits
+
+
+def _candles(n):
+    rows = []
+    price = 100.0
+    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    for index in range(n):
+        price += 0.12 + (0.25 if index % 13 == 0 else -0.04)
+        rows.append(Candle(
+            start + timedelta(hours=index), price - .1, price + .7,
+            price - .7, price, 50 + index,
+        ))
+    return rows
 
 
 class ReportingTests(unittest.TestCase):
@@ -50,6 +68,21 @@ class ReportingTests(unittest.TestCase):
             target = Path(directory) / "trades.csv"
             write_trade_csv(self.result, target)
             self.assertIn("net_pnl", target.read_text(encoding="utf-8").splitlines()[0])
+
+    def test_chronological_report_records_disjoint_ranges_and_source_hash(self):
+        evaluation = evaluate_chronological_splits(_candles(360))
+        report = build_chronological_report(
+            evaluation, instrument="BTCUSDT", interval="1h",
+            source_csv="data.csv", source_sha256="abc123",
+            data_quality={"candles_accepted": 360},
+        )
+        self.assertEqual(report["run_type"], "chronological_train_validation_test")
+        self.assertEqual(report["source_sha256"], "abc123")
+        self.assertEqual([p["name"] for p in report["partitions"]],
+                         ["train", "validation", "test"])
+        self.assertEqual(report["partitions"][1]["start_index"],
+                         report["partitions"][0]["end_index_exclusive"])
+        self.assertTrue(report["limitations"])
 
 
 if __name__ == "__main__":

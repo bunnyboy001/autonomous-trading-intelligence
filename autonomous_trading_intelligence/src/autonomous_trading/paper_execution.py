@@ -34,6 +34,8 @@ class PaperOrder:
     point_value: float = 1.0
     fee_rate: float = 0.0
     slippage_rate: float = 0.0
+    strategy: str = "unknown"
+    signal_key: str | None = None
 
 
 class PaperBroker:
@@ -63,7 +65,8 @@ class PaperBroker:
     def open_position(
         self, idea: TradeIdea, quantity: float, *,
         point_value: float = 1.0, fee_rate: float | None = None,
-        slippage_rate: float | None = None,
+        slippage_rate: float | None = None, strategy: str = "unknown",
+        signal_key: str | None = None,
     ) -> PaperOrder:
         if not all(isfinite(x) for x in (quantity, point_value)) or quantity <= 0 or point_value <= 0:
             raise ValueError("Quantity and point value must be positive")
@@ -86,7 +89,8 @@ class PaperBroker:
             self._next_id, idea.symbol, idea.side, OrderStatus.OPEN,
             quantity, entry, idea.stop, idea.target,
             datetime.now(timezone.utc).isoformat(), fees=fees, point_value=point_value,
-            fee_rate=fee_rate, slippage_rate=slippage_rate
+            fee_rate=fee_rate, slippage_rate=slippage_rate,
+            strategy=strategy, signal_key=signal_key,
         )
         self._orders[self._next_id] = order
         self._next_id += 1
@@ -133,8 +137,49 @@ class PaperBroker:
                 order.quantity, order.entry_price, order.stop_price, order.target_price,
                 order.opened_at, datetime.now(timezone.utc).isoformat(),
                 exit_price, gross, order.fees + exit_fees, net - order.fees, reason,
-                order.point_value, order.fee_rate, order.slippage_rate
+                order.point_value, order.fee_rate, order.slippage_rate,
+                order.strategy, order.signal_key,
             )
             self._orders[order.order_id] = updated
             closed.append(updated)
         return tuple(closed)
+
+    def restore_orders(self, orders: tuple[PaperOrder, ...] | list[PaperOrder]) -> None:
+        """Restore persisted order lifecycle and reconcile cash equity from ledger."""
+        by_id = {}
+        for order in orders:
+            if order.order_id <= 0 or order.order_id in by_id:
+                raise RuntimeError("Persisted paper order IDs are invalid or duplicated")
+            numeric = (
+                order.quantity, order.entry_price, order.stop_price, order.target_price,
+                order.point_value, order.fee_rate, order.slippage_rate, order.fees,
+                order.gross_pnl, order.net_pnl,
+            )
+            if (not order.symbol or not all(isfinite(value) for value in numeric)
+                    or min(numeric[:5]) <= 0
+                    or not 0 <= order.fee_rate < 1
+                    or not 0 <= order.slippage_rate < 1):
+                raise RuntimeError(f"Persisted paper order {order.order_id} has invalid values")
+            if ((order.side is Side.LONG and not order.stop_price < order.entry_price < order.target_price)
+                    or (order.side is Side.SHORT and not order.target_price < order.entry_price < order.stop_price)):
+                raise RuntimeError(f"Persisted paper order {order.order_id} has invalid price geometry")
+            if order.status is OrderStatus.CLOSED:
+                if (order.exit_price is None or not isfinite(order.exit_price)
+                        or order.exit_price <= 0 or not order.closed_at or not order.exit_reason):
+                    raise RuntimeError(f"Persisted closed order {order.order_id} is incomplete")
+            elif any(value is not None for value in (order.closed_at, order.exit_price, order.exit_reason)):
+                raise RuntimeError(f"Persisted open order {order.order_id} contains exit fields")
+            by_id[order.order_id] = order
+        expected = self.starting_equity
+        for order in by_id.values():
+            if order.status is OrderStatus.CLOSED:
+                expected += order.net_pnl
+            elif order.status is OrderStatus.OPEN:
+                expected -= order.entry_price * order.quantity * order.point_value * order.fee_rate
+            else:
+                raise RuntimeError("Persisted rejected orders cannot be restored as positions")
+        if not isfinite(expected) or expected <= 0:
+            raise RuntimeError("Paper order ledger reconciles to invalid equity")
+        self._orders = by_id
+        self._next_id = max(by_id, default=0) + 1
+        self.equity = expected

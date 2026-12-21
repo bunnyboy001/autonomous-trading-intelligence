@@ -175,3 +175,49 @@ def build_validation_report(results, *, instrument: str, interval: str, source_c
             "No performance conclusion is valid until real, clean historical data and realistic costs are supplied.",
         ],
     }
+
+
+def build_chronological_report(
+    evaluation,
+    *,
+    instrument: str,
+    interval: str,
+    source_csv: str,
+    source_sha256: str,
+    data_quality: dict[str, Any],
+) -> dict[str, Any]:
+    """Serialize fixed-rule train/validation/test evaluation and provenance."""
+    return {
+        "report_version": 1,
+        "run_type": "chronological_train_validation_test",
+        "execution_mode": "simulation_only",
+        "instrument": instrument,
+        "interval": interval,
+        "strategy": evaluation.strategy,
+        "source_csv": source_csv,
+        "source_sha256": source_sha256,
+        "data_quality": data_quality,
+        "classification": evaluation.classification,
+        "partitions": [
+            {
+                "name": partition.name,
+                "start_index": partition.start_index,
+                "end_index_exclusive": partition.end_index,
+                "first_candle_timestamp": partition.first_candle_timestamp,
+                "last_candle_timestamp": partition.last_candle_timestamp,
+                "performance": {
+                    "initial_equity": partition.result.initial_equity,
+                    "final_equity": partition.result.final_equity,
+                    "net_profit": partition.result.net_profit,
+                    "return_pct": partition.result.return_pct,
+                    "max_drawdown_pct": partition.result.max_drawdown_pct,
+                    "trade_count": partition.result.trade_count,
+                    "win_rate_pct": partition.result.win_rate_pct,
+                    "profit_factor": partition.result.profit_factor,
+                },
+                "trades": [asdict(trade) for trade in partition.result.trades],
+            }
+            for partition in evaluation.partitions
+        ],
+        "limitations": list(evaluation.warnings),
+    }

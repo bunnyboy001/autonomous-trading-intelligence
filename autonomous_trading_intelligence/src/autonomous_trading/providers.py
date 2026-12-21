@@ -33,11 +33,36 @@ class BinancePublicData:
         "1d", "3d", "1w", "1M",
     }
 
-    def __init__(self, timeout_seconds: float = 10.0, pause_seconds: float = 0.15):
-        if timeout_seconds <= 0 or pause_seconds < 0:
-            raise ValueError("Invalid HTTP timeout or pause")
+    def __init__(
+        self,
+        timeout_seconds: float = 10.0,
+        pause_seconds: float = 0.15,
+        max_attempts_per_host: int = 2,
+        retry_backoff_seconds: float = 0.25,
+        max_retry_delay_seconds: float = 2.0,
+    ):
+        if (not all(isfinite(value) for value in (
+                    timeout_seconds, pause_seconds, retry_backoff_seconds,
+                    max_retry_delay_seconds))
+                or timeout_seconds <= 0 or pause_seconds < 0
+                or not isinstance(max_attempts_per_host, int) or max_attempts_per_host < 1
+                or retry_backoff_seconds < 0 or max_retry_delay_seconds < 0):
+            raise ValueError("Invalid HTTP retry configuration")
         self.timeout_seconds = timeout_seconds
         self.pause_seconds = pause_seconds
+        self.max_attempts_per_host = max_attempts_per_host
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.max_retry_delay_seconds = max_retry_delay_seconds
+
+    def _retry_delay(self, attempt: int, retry_after: str | None = None) -> float:
+        if retry_after is not None:
+            try:
+                delay = float(retry_after)
+            except ValueError:
+                delay = self.retry_backoff_seconds * (2 ** attempt)
+        else:
+            delay = self.retry_backoff_seconds * (2 ** attempt)
+        return min(max(delay, 0.0), self.max_retry_delay_seconds)
 
     def _request_payload(self, endpoint: str, params: dict):
         failures = []
@@ -47,11 +72,20 @@ class BinancePublicData:
                 url,
                 headers={"User-Agent": "AutonomousTradingIntelligence/0.3"}
             )
-            try:
-                with urlopen(request, timeout=self.timeout_seconds) as response:
-                    return json.loads(response.read().decode("utf-8"))
-            except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-                failures.append(f"{base_url}: {exc}")
+            for attempt in range(self.max_attempts_per_host):
+                try:
+                    with urlopen(request, timeout=self.timeout_seconds) as response:
+                        return json.loads(response.read().decode("utf-8"))
+                except HTTPError as exc:
+                    failures.append(f"{base_url}: HTTP {exc.code}: {exc.reason}")
+                    if exc.code < 500 and exc.code not in {408, 425, 429}:
+                        break
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                    failures.append(f"{base_url}: {exc}")
+                    retry_after = None
+                if attempt + 1 < self.max_attempts_per_host:
+                    time.sleep(self._retry_delay(attempt, retry_after))
         raise MarketDataError("All public Binance market-data hosts failed: " + " | ".join(failures))
 
     def _request(self, params: dict) -> list:

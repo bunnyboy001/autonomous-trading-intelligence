@@ -1,15 +1,15 @@
 """Integrated risk-gated paper engine with instrument and portfolio controls."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Mapping, Sequence
 from math import isfinite
 
 from .config import RiskConfig
-from .models import TradeIdea, RiskDecision
+from .models import Side, TradeIdea, RiskDecision
 from .risk import PortfolioSnapshot, assess_trade
-from .paper_execution import PaperBroker, PaperOrder
+from .paper_execution import OrderStatus, PaperBroker, PaperOrder
 from .trade_store import TradeStore
 from .portfolio_risk import (
     InstrumentSpec, size_position, DrawdownGuard, CorrelationResult,
@@ -73,6 +73,112 @@ class PaperTradingEngine:
         self._realized_pnl_today = 0.0
         self._daily_loss_locked = False
         self._daily_baseline_unavailable = False
+        self._restore_persisted_state()
+        self.persist_runtime_state()
+
+    def _configuration(self) -> dict:
+        return {
+            "risk": asdict(self.risk_config),
+            "instrument_specs": {
+                symbol: asdict(spec)
+                for symbol, spec in sorted(self.instrument_specs.items())
+            },
+            "maximum_drawdown_fraction": self.drawdown_guard.maximum_drawdown_fraction,
+            "correlation_threshold": self.correlation_threshold,
+            "maximum_mark_age_seconds": self.maximum_mark_age_seconds,
+        }
+
+    def _runtime_state(self) -> dict:
+        return {
+            "version": 1,
+            "configuration": self._configuration(),
+            "starting_equity": self.broker.starting_equity,
+            "equity": self.broker.equity,
+            "day": self._day.isoformat(),
+            "start_of_day_equity": self._start_of_day_equity,
+            "realized_pnl_today": self._realized_pnl_today,
+            "daily_loss_locked": self._daily_loss_locked,
+            "daily_baseline_unavailable": self._daily_baseline_unavailable,
+            "drawdown_peak_equity": self.drawdown_guard.peak_equity,
+            "drawdown_locked": self.drawdown_guard.locked,
+            "marks": {
+                symbol: {"price": price, "timestamp": timestamp.isoformat()}
+                for symbol, (price, timestamp) in sorted(self._marks.items())
+            },
+            "marks_trusted_after_restart": False,
+        }
+
+    def _restore_persisted_state(self) -> None:
+        state = self.store.load_runtime_state()
+        rows = self.store.list_orders()
+        if state is None:
+            if self.store.has_runtime_history():
+                raise RuntimeError(
+                    "Paper execution history has no recoverable engine snapshot; refusing restart."
+                )
+            return
+        if state.get("configuration") != self._configuration():
+            raise RuntimeError("Paper runtime configuration differs from persisted state.")
+        if state.get("starting_equity") != self.broker.starting_equity:
+            raise RuntimeError("Starting equity differs from persisted paper account.")
+        try:
+            orders = tuple(
+                PaperOrder(
+                    order_id=row["order_id"], symbol=row["symbol"],
+                    side=Side(row["side"]), status=OrderStatus(row["status"]),
+                    quantity=row["quantity"], entry_price=row["entry_price"],
+                    stop_price=row["stop_price"], target_price=row["target_price"],
+                    opened_at=row["opened_at"], closed_at=row["closed_at"],
+                    exit_price=row["exit_price"], gross_pnl=row["gross_pnl"],
+                    fees=row["fees"], net_pnl=row["net_pnl"],
+                    exit_reason=row["exit_reason"], point_value=row["point_value"],
+                    fee_rate=row["fee_rate"], slippage_rate=row["slippage_rate"],
+                    strategy=row["strategy"], signal_key=row["signal_key"],
+                )
+                for row in rows
+            )
+            self.broker.restore_orders(orders)
+            saved_equity = float(state["equity"])
+            if not isfinite(saved_equity) or abs(saved_equity - self.broker.equity) > 1e-7:
+                raise RuntimeError("Paper equity does not reconcile with the order ledger.")
+            self._day = datetime.fromisoformat(state["day"]).date()
+            self._start_of_day_equity = float(state["start_of_day_equity"])
+            self._realized_pnl_today = float(state["realized_pnl_today"])
+            self._daily_loss_locked = bool(state["daily_loss_locked"])
+            self._daily_baseline_unavailable = bool(state["daily_baseline_unavailable"])
+            self.drawdown_guard.peak_equity = state["drawdown_peak_equity"]
+            self.drawdown_guard.locked = bool(state["drawdown_locked"])
+            if (not isfinite(self._start_of_day_equity) or self._start_of_day_equity <= 0
+                    or not isfinite(self._realized_pnl_today)
+                    or (self.drawdown_guard.peak_equity is not None
+                        and (not isfinite(self.drawdown_guard.peak_equity)
+                             or self.drawdown_guard.peak_equity <= 0))):
+                raise RuntimeError("Persisted paper risk state contains invalid equity.")
+            realized_from_ledger = 0.0
+            for order in orders:
+                if order.status is not OrderStatus.CLOSED:
+                    continue
+                closed_at = datetime.fromisoformat(order.closed_at)
+                if closed_at.tzinfo is None:
+                    raise RuntimeError("Persisted closed order has a naive close timestamp.")
+                if closed_at.astimezone(timezone.utc).date() == self._day:
+                    realized_from_ledger += order.net_pnl
+            if abs(realized_from_ledger - self._realized_pnl_today) > 1e-7:
+                raise RuntimeError("Daily realized P&L does not reconcile with the paper order ledger.")
+            self._marks = {}
+            self._roll_day_if_needed()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("Persisted paper state is incomplete or invalid.") from exc
+
+    def persist_runtime_state(
+        self,
+        *,
+        cursor: tuple[str, str, str] | None = None,
+        decision: dict | None = None,
+    ) -> None:
+        self.store.persist_runtime(
+            self.broker.orders, self._runtime_state(), cursor=cursor, decision=decision
+        )
 
     def set_correlation_prices(self, closes: Mapping[str, Sequence[float]]) -> CorrelationResult:
         """Set aligned completed close histories; caller is responsible for timestamp alignment."""
@@ -91,6 +197,7 @@ class PaperTradingEngine:
             self._daily_loss_locked = False
             # There is no trustworthy midnight mark for carried positions.
             self._daily_baseline_unavailable = bool(self.broker.open_orders)
+            self.persist_runtime_state()
 
     def _order_stop_risk(self, order: PaperOrder) -> float:
         spec = self.instrument_specs.get(order.symbol)
@@ -133,6 +240,8 @@ class PaperTradingEngine:
 
     def snapshot(self) -> EngineSnapshot:
         marked_equity, unrealized, stale = self._mark_state()
+        previous_drawdown_lock = self.drawdown_guard.locked
+        previous_daily_lock = self._daily_loss_locked
         # Do not update the peak with incomplete marks: that could hide drawdown.
         if not stale:
             self.drawdown_guard.update(marked_equity)
@@ -142,6 +251,8 @@ class PaperTradingEngine:
         if (self._realized_pnl_today <= -loss_limit + 1e-9
                 or (not stale and marked_equity <= self._start_of_day_equity - loss_limit + 1e-9)):
             self._daily_loss_locked = True
+        if self.drawdown_guard.locked != previous_drawdown_lock or self._daily_loss_locked != previous_daily_lock:
+            self.persist_runtime_state()
         return EngineSnapshot(
             equity=self.broker.equity,
             start_of_day_equity=self._start_of_day_equity,
@@ -157,8 +268,14 @@ class PaperTradingEngine:
             drawdown_fraction=drawdown,
         )
 
-    def consider(self, idea: TradeIdea) -> EngineEvent:
+    def consider(
+        self, idea: TradeIdea, *, strategy: str = "unknown",
+        signal_key: str | None = None,
+    ) -> EngineEvent:
         self._roll_day_if_needed()
+        if signal_key is not None and self.store.get_order_by_signal_key(signal_key):
+            denied = RiskDecision(False, 0.0, 0.0, "Duplicate signal key; no paper order created.")
+            return EngineEvent(False, denied.reason, risk_decision=denied)
         snapshot = self.snapshot()
         if snapshot.mark_data_stale:
             denied = RiskDecision(False, 0.0, 0.0, "Open-position mark data is missing or stale; new trade rejected.")
@@ -230,9 +347,10 @@ class PaperTradingEngine:
         order = self.broker.open_position(
             idea, sized.quantity, point_value=spec.point_value,
             fee_rate=spec.fee_rate, slippage_rate=spec.slippage_rate,
+            strategy=strategy, signal_key=signal_key,
         )
         self._marks[idea.symbol] = (order.entry_price, datetime.now(timezone.utc))
-        self.store.save(order)
+        self.persist_runtime_state()
         final_decision = RiskDecision(
             True, sized.quantity, sized.estimated_total_loss_at_stop,
             "Instrument-step sizing, estimated costs and portfolio risk checks passed; paper only."
@@ -253,6 +371,7 @@ class PaperTradingEngine:
             loss_limit = self.risk_config.max_daily_loss * self._start_of_day_equity
             if marked_equity <= self._start_of_day_equity - loss_limit + 1e-9:
                 self._daily_loss_locked = True
+        self.persist_runtime_state()
 
     def on_bar(
         self, symbol: str, high: float, low: float, close: float,
@@ -271,7 +390,6 @@ class PaperTradingEngine:
             bar_timestamp=observed_at.astimezone(timezone.utc),
         )
         for order in closed:
-            self.store.save(order)
             self._realized_pnl_today += order.net_pnl
         marked_equity, _, stale = self._mark_state(observed_at)
         if not stale:
@@ -279,4 +397,5 @@ class PaperTradingEngine:
             loss_limit = self.risk_config.max_daily_loss * self._start_of_day_equity
             if marked_equity <= self._start_of_day_equity - loss_limit + 1e-9:
                 self._daily_loss_locked = True
+        self.persist_runtime_state()
         return closed

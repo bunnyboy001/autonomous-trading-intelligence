@@ -1,5 +1,7 @@
 import tempfile
 import unittest
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 from autonomous_trading.models import Side, TradeIdea
@@ -97,6 +99,79 @@ class PaperExecutionStoreTests(unittest.TestCase):
             self.assertEqual(row["point_value"], 10)
             self.assertEqual(row["fee_rate"], 0.001)
             self.assertEqual(row["slippage_rate"], 0.002)
+
+    def test_runtime_state_order_cursor_and_decision_commit_atomically(self):
+        from autonomous_trading.paper_execution import PaperOrder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "atomic.sqlite3"
+            store = TradeStore(path)
+            initial = {"version": 1, "equity": 10_000.0}
+            store.persist_runtime((), initial, cursor=("BTC", "1m", "2026-01-01T00:00:00+00:00"))
+            before = store.load_runtime_state()
+            broker = PaperBroker(fee_rate=0, slippage_rate=0)
+            order = broker.open_position(
+                TradeIdea("BTC", Side.LONG, 100, 95, 110, .9), 1,
+                signal_key="BTC|1m|next",
+            )
+            decision = {
+                "signal_key": "BTC|1m|next", "symbol": "BTC", "interval": "1m",
+                "candle_timestamp": "2026-01-01T00:01:00+00:00", "regime": "trending_up",
+                "strategy": "trend_breakout", "side": "long", "score": .9,
+                "outcome": "accepted", "reason": "test", "order_id": order.order_id,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+            with sqlite3.connect(path) as db:
+                db.execute("""
+                    CREATE TRIGGER interrupt_decision BEFORE INSERT ON paper_decisions
+                    BEGIN SELECT RAISE(ABORT, 'simulated interrupted write'); END
+                """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "simulated interrupted write"):
+                store.persist_runtime(
+                    (order,), {"version": 1, "equity": 9_999.0},
+                    cursor=("BTC", "1m", "2026-01-01T00:01:00+00:00"),
+                    decision=decision,
+                )
+            self.assertEqual(store.list_orders(), [])
+            self.assertEqual(store.load_runtime_state(), before)
+            with sqlite3.connect(path) as db:
+                cursor = db.execute(
+                    "SELECT last_processed_timestamp FROM runtime_state WHERE symbol='BTC'"
+                ).fetchone()[0]
+            self.assertEqual(cursor, "2026-01-01T00:00:00+00:00")
+            self.assertEqual(store.list_decisions(), [])
+
+    def test_corrupt_state_checksum_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TradeStore(Path(tmp) / "corrupt.sqlite3")
+            store.persist_runtime((), {"version": 1, "equity": 10_000})
+            with sqlite3.connect(store.path) as db:
+                db.execute("UPDATE engine_runtime_state SET payload='{}'")
+            with self.assertRaisesRegex(RuntimeError, "checksum"):
+                store.load_runtime_state()
+
+    def test_runtime_lock_releases_and_rejects_duplicate_owner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TradeStore(Path(tmp) / "lock.sqlite3")
+            now = datetime.now(timezone.utc).isoformat()
+            store.acquire_runtime_lock(now)
+            with self.assertRaisesRegex(RuntimeError, "active owner"):
+                store.acquire_runtime_lock(now)
+            store.release_runtime_lock()
+            store.acquire_runtime_lock(now)
+            store.release_runtime_lock()
+
+    def test_runtime_lock_recovers_after_owner_process_is_gone(self):
+        import socket
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TradeStore(Path(tmp) / "crashed-lock.sqlite3")
+            with sqlite3.connect(store.path) as db:
+                db.execute(
+                    "INSERT INTO runtime_lock(id, hostname, pid, acquired_at) VALUES (1, ?, ?, ?)",
+                    (socket.gethostname(), 2_147_483_647, datetime.now(timezone.utc).isoformat()),
+                )
+            store.acquire_runtime_lock(datetime.now(timezone.utc).isoformat())
+            store.release_runtime_lock()
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@
     {
       "aggregate_profit_factor": 1.066744136792366,
       "average_return_pct": 0.28751536160708374,
-      "classification": "promising_research_candidate",
+      "classification": "synthetic_software_check",
       "folds": [
         {
           "fold_number": 1,

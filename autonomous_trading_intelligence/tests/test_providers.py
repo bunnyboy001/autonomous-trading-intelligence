@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
 from autonomous_trading.providers import BinancePublicData, MarketDataError
@@ -122,6 +123,79 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(spec.quantity_step, 0.00001)
         self.assertEqual(spec.fee_rate, 0.001)
         self.assertEqual(spec.slippage_rate, 0.0005)
+
+    def test_request_retries_transient_network_failure_with_bounded_attempts(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def read(self):
+                return b'{"ok": true}'
+
+        provider = BinancePublicData(
+            pause_seconds=0, max_attempts_per_host=2,
+            retry_backoff_seconds=0, max_retry_delay_seconds=0,
+        )
+        provider.BASE_URLS = ("https://one.example",)
+        with patch("autonomous_trading.providers.urlopen",
+                   side_effect=[URLError("temporary"), Response()]) as request, \
+                patch("autonomous_trading.providers.time.sleep") as sleep:
+            self.assertEqual(provider._request_payload("/test", {}), {"ok": True})
+        self.assertEqual(request.call_count, 2)
+        sleep.assert_called_once_with(0)
+
+    def test_request_falls_back_to_another_public_host(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def read(self):
+                return b'{"price": "1"}'
+
+        provider = BinancePublicData(pause_seconds=0, max_attempts_per_host=1)
+        provider.BASE_URLS = ("https://one.example", "https://two.example")
+        with patch("autonomous_trading.providers.urlopen",
+                   side_effect=[URLError("unavailable"), Response()]) as request:
+            self.assertEqual(
+                provider._request_payload("/ticker", {"symbol": "BTCUSDT"}),
+                {"price": "1"},
+            )
+        self.assertEqual(request.call_count, 2)
+
+    def test_request_does_not_retry_permanent_client_errors(self):
+        provider = BinancePublicData(pause_seconds=0, max_attempts_per_host=3)
+        provider.BASE_URLS = ("https://one.example",)
+        error = HTTPError("https://one.example/test", 400, "bad request", None, None)
+        with patch("autonomous_trading.providers.urlopen", side_effect=error) as request:
+            with self.assertRaisesRegex(MarketDataError, "HTTP 400"):
+                provider._request_payload("/test", {})
+        self.assertEqual(request.call_count, 1)
+
+    def test_rate_limit_retry_after_is_capped(self):
+        class Response:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def read(self):
+                return b'{"ok": true}'
+
+        provider = BinancePublicData(
+            pause_seconds=0, max_attempts_per_host=2,
+            max_retry_delay_seconds=1.5,
+        )
+        provider.BASE_URLS = ("https://one.example",)
+        rate_limited = HTTPError(
+            "https://one.example/test", 429, "rate limited", None, None
+        )
+        rate_limited.headers = {"Retry-After": "30"}
+        with patch("autonomous_trading.providers.urlopen",
+                   side_effect=[rate_limited, Response()]), \
+                patch("autonomous_trading.providers.time.sleep") as sleep:
+            self.assertEqual(provider._request_payload("/test", {}), {"ok": True})
+        sleep.assert_called_once_with(1.5)
 
 
 if __name__ == "__main__":

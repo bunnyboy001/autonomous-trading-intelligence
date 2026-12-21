@@ -133,7 +133,7 @@ class PaperRuntimeTests(unittest.TestCase):
         store = TradeStore(self.db)
         broker = PaperBroker(fee_rate=0, slippage_rate=0)
         store.save(broker.open_position(TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9), 1))
-        with self.assertRaisesRegex(RuntimeError, "Paper order history exists"):
+        with self.assertRaisesRegex(RuntimeError, "no recoverable engine snapshot"):
             build_paper_runtime(str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec})
 
     def test_runtime_refuses_restart_with_closed_paper_order(self):
@@ -142,7 +142,7 @@ class PaperRuntimeTests(unittest.TestCase):
         broker = PaperBroker(fee_rate=0, slippage_rate=0)
         broker.open_position(TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9), 1)
         store.save(broker.process_bar("BTCUSDT", 105, 99, 104)[0])
-        with self.assertRaisesRegex(RuntimeError, "Paper order history exists"):
+        with self.assertRaisesRegex(RuntimeError, "no recoverable engine snapshot"):
             build_paper_runtime(str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec})
 
     def test_missing_ticker_cannot_open_from_candle_close(self):
@@ -191,6 +191,215 @@ class PaperRuntimeTests(unittest.TestCase):
         self.assertFalse(cycle.feed[0].healthy)
         self.assertIn("feed_unhealthy", cycle.symbols[0].decision)
         self.assertEqual(cycle.open_positions, 0)
+
+    def test_restart_restores_open_order_equity_and_requires_fresh_mark(self):
+        from autonomous_trading.models import Side, TradeIdea
+        from autonomous_trading.paper_runtime import build_paper_runtime
+
+        provider = FakeProvider(self.candles)
+        first = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+            provider=provider,
+        )
+        event = first.engine.consider(
+            TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9),
+            strategy="trend_breakout", signal_key="BTCUSDT|1m|test-candle",
+        )
+        self.assertTrue(event.accepted)
+        saved_equity = first.engine.broker.equity
+        saved_risk = first.engine.snapshot().open_risk_amount
+        saved_day_start = first.engine.snapshot().start_of_day_equity
+        first.close()
+
+        restored = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+            provider=provider,
+        )
+        self.addCleanup(restored.close)
+        self.assertEqual(len(restored.engine.broker.open_orders), 1)
+        self.assertAlmostEqual(restored.engine.broker.equity, saved_equity)
+        self.assertAlmostEqual(restored.engine.snapshot().open_risk_amount, saved_risk)
+        self.assertEqual(restored.engine.snapshot().start_of_day_equity, saved_day_start)
+        self.assertTrue(restored.engine.snapshot().mark_data_stale)
+
+    def test_runtime_single_runner_lock_rejects_second_owner(self):
+        from autonomous_trading.paper_runtime import build_paper_runtime
+        first = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+            provider=FakeProvider(self.candles),
+        )
+        self.addCleanup(first.close)
+        with self.assertRaisesRegex(RuntimeError, "active owner"):
+            build_paper_runtime(
+                str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+                provider=FakeProvider(self.candles),
+            )
+
+    def test_restart_restores_closed_equity_daily_loss_and_decision_history(self):
+        from autonomous_trading.models import Side, TradeIdea
+        from autonomous_trading.paper_runtime import build_paper_runtime
+
+        provider = FakeProvider(self.candles)
+        runtime = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        for index in range(20):
+            event = runtime.engine.consider(
+                TradeIdea("BTCUSDT", Side.LONG, 100, 95, 110, .9),
+                strategy="trend_breakout", signal_key=f"loss-{index}",
+            )
+            if not event.accepted:
+                break
+            runtime.engine.on_bar("BTCUSDT", 101, 94, 96)
+        before = runtime.engine.snapshot()
+        self.assertTrue(before.daily_loss_limit_reached)
+        self.assertGreater(len(runtime.trade_store.list_orders()), 4)
+        runtime.close()
+
+        restored = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        self.addCleanup(restored.close)
+        after = restored.engine.snapshot()
+        self.assertAlmostEqual(after.equity, before.equity)
+        self.assertAlmostEqual(after.realized_pnl_today, before.realized_pnl_today)
+        self.assertEqual(after.start_of_day_equity, before.start_of_day_equity)
+        self.assertTrue(after.daily_loss_limit_reached)
+
+    def test_runtime_records_no_signal_decisions_with_processed_cursor(self):
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        runtime = self.make_runtime()
+        runtime.run_once()
+        self.now += timedelta(minutes=1)
+        runtime.collector.provider.candles += (
+            Candle(self.now - timedelta(minutes=1), 100, 101, 99, 100, 10),
+        )
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(None, "range_or_neutral", "no eligible setup")):
+            result = runtime.run_once()
+        self.assertEqual(result.symbols[0].decision, "no eligible setup")
+        decisions = runtime.trade_store.list_decisions()
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(decisions[0]["outcome"], "no_signal")
+        self.assertEqual(
+            runtime.candle_store.get_runtime_cursor("BTCUSDT", "1m").isoformat(),
+            (self.now - timedelta(minutes=1)).isoformat(),
+        )
+
+    def test_configuration_change_fails_closed_on_restart(self):
+        from autonomous_trading.paper_runtime import build_paper_runtime
+        first = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+            provider=FakeProvider(self.candles),
+        )
+        first.close()
+        with self.assertRaisesRegex(RuntimeError, "Starting equity differs"):
+            build_paper_runtime(
+                str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+                starting_equity=9_000, provider=FakeProvider(self.candles),
+            )
+
+    def test_midnight_baseline_lock_survives_restart_with_open_position(self):
+        from autonomous_trading.models import Side, TradeIdea
+        from autonomous_trading.paper_runtime import build_paper_runtime
+
+        provider = FakeProvider(self.candles)
+        first = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        event = first.engine.consider(
+            TradeIdea("BTCUSDT", Side.LONG, 100, 95, 110, .9),
+            strategy="trend_breakout", signal_key="midnight-position",
+        )
+        self.assertTrue(event.accepted)
+        tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+        first.engine._roll_day_if_needed(tomorrow)
+        baseline = first.engine.snapshot().start_of_day_equity
+        self.assertTrue(first.engine.snapshot().daily_loss_limit_reached)
+        first.close()
+
+        restored = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        self.addCleanup(restored.close)
+        snapshot = restored.engine.snapshot()
+        self.assertAlmostEqual(snapshot.start_of_day_equity, baseline)
+        self.assertTrue(snapshot.daily_loss_limit_reached)
+        self.assertTrue(snapshot.mark_data_stale)
+
+    def test_processing_crash_after_order_write_does_not_duplicate_order(self):
+        import sqlite3
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        from autonomous_trading.models import Side, TradeIdea
+
+        provider = FakeProvider(self.candles)
+        first = self.make_runtime(provider)
+        first.run_once()
+        self.now += timedelta(minutes=1)
+        provider.candles += (
+            Candle(self.now - timedelta(minutes=1), 100, 101, 99, 100, 10),
+        )
+        idea = TradeIdea("BTCUSDT", Side.LONG, 100, 95, 110, .9)
+        persist = first.trade_store.persist_runtime
+
+        def interrupt_before_decision(*args, **kwargs):
+            if kwargs.get("decision") is not None:
+                raise sqlite3.OperationalError("simulated process interruption")
+            return persist(*args, **kwargs)
+
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "test signal")), \
+                patch.object(first.trade_store, "persist_runtime",
+                             side_effect=interrupt_before_decision):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "interruption"):
+                first.run_once()
+        self.assertEqual(len(first.trade_store.list_orders()), 1)
+        self.assertEqual(first.trade_store.list_decisions(), [])
+
+        recovered = self.make_runtime(provider)
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "test signal")):
+            result = recovered.run_once()
+        self.assertEqual(len(recovered.trade_store.list_orders()), 1)
+        self.assertEqual(result.open_positions, 1)
+        self.assertEqual(recovered.trade_store.list_decisions()[0]["outcome"], "skipped")
+
+    def test_cursor_without_engine_snapshot_fails_closed(self):
+        self.candle_store = CandleStore(self.db)
+        self.candle_store.set_runtime_cursor(
+            "BTCUSDT", "1m", datetime.now(timezone.utc)
+        )
+        with self.assertRaisesRegex(RuntimeError, "execution history"):
+            build_paper_runtime(
+                str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+                provider=FakeProvider(self.candles),
+            )
+
+    def test_daily_realized_pnl_must_reconcile_to_closed_order_ledger(self):
+        from autonomous_trading.paper_runtime import build_paper_runtime
+        from autonomous_trading.models import Side, TradeIdea
+        runtime = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+            provider=FakeProvider(self.candles),
+        )
+        for index in range(2):
+            event = runtime.engine.consider(
+                TradeIdea("BTCUSDT", Side.LONG, 100, 95, 110, .9),
+                strategy="trend_breakout", signal_key=f"reconcile-{index}",
+            )
+            self.assertTrue(event.accepted)
+            runtime.engine.on_bar("BTCUSDT", 101, 94, 96)
+        invalid_state = runtime.engine._runtime_state()
+        invalid_state["realized_pnl_today"] = 0.0
+        runtime.trade_store.persist_runtime(runtime.engine.broker.orders, invalid_state)
+        runtime.close()
+        with self.assertRaisesRegex(RuntimeError, "does not reconcile"):
+            build_paper_runtime(
+                str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec},
+                provider=FakeProvider(self.candles),
+            )
 
 
 if __name__ == "__main__":
