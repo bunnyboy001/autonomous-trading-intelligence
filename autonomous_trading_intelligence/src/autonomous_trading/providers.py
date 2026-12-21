@@ -1,0 +1,210 @@
+"""Public market-data adapters. No API keys or trading endpoints are used."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from .market_data import Candle
+
+
+class MarketDataError(RuntimeError):
+    """Raised when a public market-data request fails or returns invalid data."""
+
+
+class BinancePublicData:
+    """Fetch public spot OHLCV candles from Binance REST API.
+
+    This adapter is read-only and calls only /api/v3/klines. It has no
+    account, order, withdrawal, or private API functionality.
+    """
+
+    # Binance documents both hosts for public market-data requests.
+    BASE_URLS = ("https://data-api.binance.vision", "https://api.binance.com",
+                 "https://api1.binance.com", "https://api2.binance.com")
+    INTERVALS = {
+        "1m", "3m", "5m", "15m", "30m",
+        "1h", "2h", "4h", "6h", "8h", "12h",
+        "1d", "3d", "1w", "1M",
+    }
+
+    def __init__(self, timeout_seconds: float = 10.0, pause_seconds: float = 0.15):
+        if timeout_seconds <= 0 or pause_seconds < 0:
+            raise ValueError("Invalid HTTP timeout or pause")
+        self.timeout_seconds = timeout_seconds
+        self.pause_seconds = pause_seconds
+
+    def _request_payload(self, endpoint: str, params: dict):
+        failures = []
+        for base_url in self.BASE_URLS:
+            url = base_url + endpoint + ("?" + urlencode(params) if params else "")
+            request = Request(
+                url,
+                headers={"User-Agent": "AutonomousTradingIntelligence/0.3"}
+            )
+            try:
+                with urlopen(request, timeout=self.timeout_seconds) as response:
+                    return json.loads(response.read().decode("utf-8"))
+            except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                failures.append(f"{base_url}: {exc}")
+        raise MarketDataError("All public Binance market-data hosts failed: " + " | ".join(failures))
+
+    def _request(self, params: dict) -> list:
+        payload = self._request_payload("/api/v3/klines", params)
+        if not isinstance(payload, list):
+            raise MarketDataError("Unexpected kline response shape")
+        return payload
+
+    def fetch_last_price(self, symbol: str) -> float:
+        """Fetch the current public spot ticker price (no authentication)."""
+        if not symbol or not symbol.isalnum():
+            raise ValueError("Use a valid Binance spot symbol such as BTCUSDT")
+        payload = self._request_payload("/api/v3/ticker/price", {"symbol": symbol.upper()})
+        try:
+            price = float(payload["price"])
+        except (TypeError, KeyError, ValueError) as exc:
+            raise MarketDataError("Malformed ticker-price response") from exc
+        if not (price > 0 and price < float("inf")):
+            raise MarketDataError("Ticker price must be positive and finite")
+        return price
+
+    def fetch_instrument_spec(self, symbol: str, fee_rate: float = 0.001,
+                              slippage_rate: float = 0.0005):
+        """Resolve current Binance spot lot/tick filters for paper sizing.
+
+        Fee and slippage values are explicit conservative research assumptions,
+        not account-specific exchange commission quotes.
+        """
+        from .portfolio_risk import InstrumentSpec
+        if not symbol or not symbol.isalnum():
+            raise ValueError("Use a valid Binance spot symbol such as BTCUSDT")
+        payload = self._request_payload("/api/v3/exchangeInfo", {"symbol": symbol.upper()})
+        try:
+            row = next(item for item in payload["symbols"] if item["symbol"] == symbol.upper())
+            if row.get("status") != "TRADING":
+                raise MarketDataError(f"{symbol} is not currently in TRADING status")
+            filters = {item["filterType"]: item for item in row["filters"]}
+            lot = filters["LOT_SIZE"]
+            price = filters["PRICE_FILTER"]
+            spec = InstrumentSpec(
+                symbol=symbol.upper(), point_value=1.0,
+                tick_size=float(price["tickSize"]),
+                quantity_step=float(lot["stepSize"]),
+                minimum_quantity=float(lot["minQty"]),
+                maximum_quantity=float(lot["maxQty"]),
+                fee_rate=fee_rate, slippage_rate=slippage_rate,
+            )
+        except (KeyError, StopIteration, TypeError, ValueError) as exc:
+            if isinstance(exc, MarketDataError):
+                raise
+            raise MarketDataError(f"Unable to resolve spot instrument filters for {symbol}") from exc
+        return spec
+
+    @staticmethod
+    def _to_candle(row: list) -> Candle:
+        if not isinstance(row, list) or len(row) < 6:
+            raise MarketDataError("Malformed kline row")
+        try:
+            timestamp = datetime.fromtimestamp(int(row[0]) / 1000, tz=timezone.utc)
+            candle = Candle(
+                timestamp=timestamp,
+                open=float(row[1]),
+                high=float(row[2]),
+                low=float(row[3]),
+                close=float(row[4]),
+                volume=float(row[5]),
+            )
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            raise MarketDataError("Invalid kline values") from exc
+        if min(candle.open, candle.high, candle.low, candle.close) <= 0:
+            raise MarketDataError("Non-positive price returned by provider")
+        if candle.high < max(candle.open, candle.close, candle.low):
+            raise MarketDataError("Invalid OHLC relationship returned by provider")
+        if candle.volume < 0:
+            raise MarketDataError("Negative volume returned by provider")
+        return candle
+
+    def fetch_klines(
+        self,
+        symbol: str,
+        interval: str = "1h",
+        limit: int = 500,
+        start_time_ms: int | None = None,
+        end_time_ms: int | None = None,
+    ) -> tuple[Candle, ...]:
+        if not symbol or not symbol.isalnum():
+            raise ValueError("Use a valid Binance spot symbol such as BTCUSDT")
+        if interval not in self.INTERVALS:
+            raise ValueError(f"Unsupported interval: {interval}")
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+
+        params = {"symbol": symbol.upper(), "interval": interval, "limit": limit}
+        if start_time_ms is not None:
+            params["startTime"] = int(start_time_ms)
+        if end_time_ms is not None:
+            params["endTime"] = int(end_time_ms)
+
+        rows = self._request(params)
+        # Binance includes the currently forming kline. It is not a completed
+        # observation and must not enter signals/backtests. Real Binance rows
+        # include close-time milliseconds at index 6.
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        closed_rows = []
+        for row in rows:
+            if isinstance(row, list) and len(row) > 6:
+                try:
+                    close_time_ms = int(row[6])
+                except (TypeError, ValueError) as exc:
+                    raise MarketDataError("Malformed kline close timestamp") from exc
+                if close_time_ms >= now_ms:
+                    continue
+            closed_rows.append(row)
+        candles = tuple(self._to_candle(row) for row in closed_rows)
+        timestamps = [c.timestamp for c in candles]
+        if timestamps != sorted(timestamps) or len(set(timestamps)) != len(timestamps):
+            raise MarketDataError("Provider returned duplicate or unordered candles")
+        return candles
+
+    def fetch_history(
+        self,
+        symbol: str,
+        interval: str = "1h",
+        total_candles: int = 2000,
+    ) -> tuple[Candle, ...]:
+        """Fetch the most recent completed candles using backward pagination.
+
+        Binance returns the latest page when no time bound is supplied. Older
+        pages must therefore be requested with endTime before the first candle
+        already collected. This method is capped at 10,000 candles.
+        """
+        if not 1 <= total_candles <= 10_000:
+            raise ValueError("total_candles must be between 1 and 10000")
+        page_size = min(1000, total_candles)
+        newest = list(self.fetch_klines(symbol, interval, page_size))
+        if not newest:
+            return ()
+        collected = newest
+        while len(collected) < total_candles:
+            remaining = min(1000, total_candles - len(collected))
+            oldest_open_ms = int(collected[0].timestamp.timestamp() * 1000)
+            older = self.fetch_klines(
+                symbol=symbol, interval=interval, limit=remaining,
+                end_time_ms=oldest_open_ms - 1,
+            )
+            if not older:
+                break
+            older = [c for c in older if c.timestamp < collected[0].timestamp]
+            if not older:
+                break
+            collected = older + collected
+            if self.pause_seconds:
+                time.sleep(self.pause_seconds)
+            if len(older) < remaining:
+                break
+        return tuple(collected[-total_candles:])
+

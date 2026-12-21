@@ -1,0 +1,115 @@
+{
+  "data_quality": {
+    "candles_accepted": 3000,
+    "errors": [],
+    "gap_override_used": false,
+    "gaps_detected": 0,
+    "rejected_rows": 0,
+    "rows_read": 3000
+  },
+  "execution_mode": "simulation_only",
+  "instrument": "SYNTHETIC_BTC",
+  "interval": "1h",
+  "limitations": [
+    "Strategy parameters are fixed; this evaluates consistency, not parameter optimization.",
+    "Each fold starts with fresh simulated capital; results are not one continuous compounded account.",
+    "The underlying backtester is single-position per instrument and OHLCV-based.",
+    "The screening labels are research triage only and never enable live trading.",
+    "No performance conclusion is valid until real, clean historical data and realistic costs are supplied."
+  ],
+  "report_version": 1,
+  "run_type": "out_of_sample_strategy_validation",
+  "source_csv": "/tmp/ati_research/data/SYNTHETIC_BTC_1h.csv",
+  "strategies": [
+    {
+      "aggregate_profit_factor": 1.0525509251215632,
+      "average_return_pct": 0.27402443758151995,
+      "classification": "promising_research_candidate",
+      "folds": [
+        {
+          "fold_number": 1,
+          "max_drawdown_pct": 5.486466408887245,
+          "return_pct": -4.837070296405345,
+          "test_end_index": 1125,
+          "test_start_index": 500,
+          "trade_count": 33
+        },
+        {
+          "fold_number": 2,
+          "max_drawdown_pct": 2.7034846238355037,
+          "return_pct": 0.05556043515072815,
+          "test_end_index": 1750,
+          "test_start_index": 1125,
+          "trade_count": 28
+        },
+        {
+          "fold_number": 3,
+          "max_drawdown_pct": 1.5608803461091123,
+          "return_pct": 1.804733089695692,
+          "test_end_index": 2375,
+          "test_start_index": 1750,
+          "trade_count": 28
+        },
+        {
+          "fold_number": 4,
+          "max_drawdown_pct": 1.119503033170502,
+          "return_pct": 4.072874521885005,
+          "test_end_index": 3000,
+          "test_start_index": 2375,
+          "trade_count": 31
+        }
+      ],
+      "median_return_pct": 0.93014676242321,
+      "positive_fold_pct": 75.0,
+      "strategy": "trend_breakout",
+      "total_trades": 120,
+      "worst_fold_drawdown_pct": 5.486466408887245,
+      "worst_fold_return_pct": -4.837070296405345
+    },
+    {
+      "aggregate_profit_factor": 0.3609098020968552,
+      "average_return_pct": -2.8362050311846905,
+      "classification": "weak_or_inconsistent",
+      "folds": [
+        {
+          "fold_number": 1,
+          "max_drawdown_pct": 2.6869269893989074,
+          "return_pct": -2.225786661678285,
+          "test_end_index": 1125,
+          "test_start_index": 500,
+          "trade_count": 12
+        },
+        {
+          "fold_number": 2,
+          "max_drawdown_pct": 0.7975304699034668,
+          "return_pct": 0.5394308055268267,
+          "test_end_index": 1750,
+          "test_start_index": 1125,
+          "trade_count": 9
+        },
+        {
+          "fold_number": 3,
+          "max_drawdown_pct": 5.4499683939251735,
+          "return_pct": -5.4499683939251735,
+          "test_end_index": 2375,
+          "test_start_index": 1750,
+          "trade_count": 24
+        },
+        {
+          "fold_number": 4,
+          "max_drawdown_pct": 5.096256646535523,
+          "return_pct": -4.20849587466213,
+          "test_end_index": 3000,
+          "test_start_index": 2375,
+          "trade_count": 30
+        }
+      ],
+      "median_return_pct": -3.2171412681702076,
+      "positive_fold_pct": 25.0,
+      "strategy": "mean_reversion",
+      "total_trades": 75,
+      "worst_fold_drawdown_pct": 5.4499683939251735,
+      "worst_fold_return_pct": -5.4499683939251735
+    }
+  ]
+}

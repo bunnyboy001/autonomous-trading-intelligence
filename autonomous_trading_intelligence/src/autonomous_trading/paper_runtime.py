@@ -1,0 +1,247 @@
+"""Event-driven, paper-only orchestration using completed candles and live ticker snapshots.
+
+Signals use only the newest completed candle. Paper entries use a subsequent
+public ticker snapshot, never a retroactively assumed candle open. The broker
+skips the partial entry candle because OHLC cannot reveal intrabar sequencing.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Iterable, Mapping
+
+from .decision import make_decision
+from .engine import EngineEvent, PaperTradingEngine
+from .features import build_features
+from .live_feed import CandleStore, LiveCandleCollector, FeedCycle
+from .market_data import Candle
+from .models import TradeIdea
+from .portfolio_risk import InstrumentSpec
+from .paper_execution import PaperBroker
+from .trade_store import TradeStore
+
+
+@dataclass(frozen=True)
+class RuntimeSymbolResult:
+    symbol: str
+    candle_timestamp: str | None
+    decision: str
+    regime: str | None = None
+    event: EngineEvent | None = None
+    closed_orders: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class RuntimeCycle:
+    feed: tuple[FeedCycle, ...]
+    symbols: tuple[RuntimeSymbolResult, ...]
+    paper_equity: float
+    open_positions: int
+    marked_equity: float
+    drawdown_fraction: float
+    paper_only: bool = True
+
+
+class PaperMarketRuntime:
+    """Connect public candle collection to strategy decisions and paper execution."""
+
+    def __init__(
+        self,
+        collector: LiveCandleCollector,
+        candle_store: CandleStore,
+        engine: PaperTradingEngine,
+        symbols: Iterable[str],
+        interval: str = "1m",
+        history_limit: int = 500,
+        minimum_history: int = 80,
+        spot_long_only: bool = True,
+    ):
+        self.collector = collector
+        self.candle_store = candle_store
+        self.engine = engine
+        self.symbols = tuple(dict.fromkeys(s.upper().strip() for s in symbols if s.strip()))
+        if not self.symbols:
+            raise ValueError("At least one symbol is required")
+        if history_limit < minimum_history or minimum_history < 40:
+            raise ValueError("history_limit must be >= minimum_history and minimum_history >= 40")
+        self.interval = interval
+        self.history_limit = history_limit
+        self.minimum_history = minimum_history
+        self.spot_long_only = spot_long_only
+        self._last_processed: dict[str, datetime] = {
+            symbol: cursor.astimezone(timezone.utc)
+            for symbol in self.symbols
+            if (cursor := self.candle_store.get_runtime_cursor(symbol, self.interval)) is not None
+        }
+
+    def _current_price(self, symbol: str, fallback: float) -> float:
+        provider = self.collector.provider
+        fetcher = getattr(provider, "fetch_last_price", None)
+        return float(fetcher(symbol)) if callable(fetcher) else float(fallback)
+
+    @staticmethod
+    def _round_price(price: float, tick_size: float, upward: bool) -> float:
+        from math import ceil, floor
+        units = price / tick_size
+        return (ceil(units - 1e-12) if upward else floor(units + 1e-12)) * tick_size
+
+    def run_once(self) -> RuntimeCycle:
+        feed = self.collector.collect_once(self.symbols, self.interval, limit=min(self.history_limit, 1000))
+        by_symbol = {item.symbol: item for item in feed}
+        results: list[RuntimeSymbolResult] = []
+
+        for symbol in self.symbols:
+            status = by_symbol.get(symbol)
+            if status is None or not status.healthy:
+                results.append(RuntimeSymbolResult(
+                    symbol, status.latest_candle_utc if status else None,
+                    "feed_unhealthy; no decisions or orders",
+                ))
+                continue
+
+            candles = self.candle_store.load(symbol, self.interval, self.history_limit)
+            if len(candles) < self.minimum_history:
+                results.append(RuntimeSymbolResult(
+                    symbol, candles[-1].timestamp.isoformat() if candles else None,
+                    f"warming_up; need {self.minimum_history} candles, have {len(candles)}",
+                ))
+                continue
+
+            latest = candles[-1]
+            latest_utc = latest.timestamp.astimezone(timezone.utc)
+            previous = self._last_processed.get(symbol)
+            open_for_symbol = [o for o in self.engine.broker.open_orders if o.symbol == symbol]
+
+            # Refresh marks independently of candle cadence so stale marks block new risk.
+            live_price = None
+            if open_for_symbol:
+                try:
+                    live_price = self._current_price(symbol, latest.close)
+                    self.engine.update_mark(symbol, live_price, self.collector.clock())
+                except Exception:
+                    live_price = None
+
+            if previous is not None and latest_utc <= previous:
+                results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "no_new_completed_candle"))
+                continue
+
+            # Process only bars that began after an order was opened. The broker
+            # skips the partial entry candle because OHLC cannot reveal intrabar order.
+            closed = self.engine.on_bar(
+                symbol, latest.high, latest.low, latest.close,
+                timestamp=latest.timestamp, open_price=latest.open,
+            )
+            self._last_processed[symbol] = latest_utc
+            self.candle_store.set_runtime_cursor(symbol, self.interval, latest_utc)
+
+            features = build_features(list(candles))
+            signal_row = features[-1]
+            decision = make_decision(symbol, signal_row)
+            event = None
+            message = decision.reason
+            if decision.idea is not None:
+                prior_idea = decision.idea
+                if open_for_symbol:
+                    message = "existing_position_open; no additional position for this spot symbol"
+                elif self.spot_long_only and prior_idea.side.value != "long":
+                    message = "short_signal_skipped; Binance spot paper mode is long-only"
+                else:
+                    try:
+                        entry = self._current_price(symbol, latest.close)
+                    except Exception as exc:
+                        entry = None
+                        message = f"ticker_unavailable; no paper order: {type(exc).__name__}: {exc}"
+                    if entry is not None:
+                        stop_distance = abs(prior_idea.entry - prior_idea.stop)
+                        target_distance = abs(prior_idea.target - prior_idea.entry)
+                        spec = self.engine.instrument_specs[symbol]
+                        if prior_idea.side.value == "long":
+                            stop = self._round_price(entry - stop_distance, spec.tick_size, upward=False)
+                            target = self._round_price(entry + target_distance, spec.tick_size, upward=True)
+                            valid = 0 < stop < entry < target
+                        else:
+                            stop = self._round_price(entry + stop_distance, spec.tick_size, upward=True)
+                            target = self._round_price(entry - target_distance, spec.tick_size, upward=False)
+                            valid = 0 < target < entry < stop
+                        if not valid:
+                            message = "signal_invalidated_at_live_ticker; no paper order"
+                        else:
+                            idea = TradeIdea(
+                                symbol=symbol, side=prior_idea.side, entry=entry,
+                                stop=stop, target=target, score=prior_idea.score,
+                                rationale=(prior_idea.rationale +
+                                           " Signal used completed candle; paper fill uses subsequent live ticker snapshot."),
+                            )
+                            event = self.engine.consider(idea)
+                            message = event.message
+                            self.engine.update_mark(symbol, entry, self.collector.clock())
+            # on_bar marks the completed candle close; refresh again to the
+            # latest ticker so open-position equity is not left on a stale close.
+            if any(o.symbol == symbol for o in self.engine.broker.open_orders):
+                try:
+                    current_mark = self._current_price(symbol, latest.close)
+                    self.engine.update_mark(symbol, current_mark, self.collector.clock())
+                except Exception:
+                    pass  # stale-mark guard blocks additional risk until recovered
+
+            results.append(RuntimeSymbolResult(
+                symbol, latest_utc.isoformat(), message, decision.regime,
+                event, tuple(order.order_id for order in closed),
+            ))
+
+        snapshot = self.engine.snapshot()
+        return RuntimeCycle(
+            feed=feed, symbols=tuple(results), paper_equity=snapshot.equity,
+            open_positions=snapshot.open_positions, marked_equity=snapshot.marked_equity,
+            drawdown_fraction=snapshot.drawdown_fraction,
+        )
+
+
+def build_paper_runtime(
+    database_path: str,
+    symbols: Iterable[str],
+    instrument_specs: Mapping[str, InstrumentSpec],
+    starting_equity: float = 10_000.0,
+    interval: str = "1m",
+    provider=None,
+) -> PaperMarketRuntime:
+    """Construct a paper runtime; explicit instrument specs are mandatory."""
+    symbols = tuple(s.upper().strip() for s in symbols)
+    missing = set(symbols) - set(instrument_specs)
+    if missing:
+        raise ValueError(f"Explicit instrument specifications required for: {', '.join(sorted(missing))}")
+    candle_store = CandleStore(database_path)
+    trade_store = TradeStore(database_path)
+    existing_open = [row for row in trade_store.list_orders() if row["status"] == "open"]
+    if existing_open:
+        raise RuntimeError(
+            "Open paper positions exist in this database from an earlier process. "
+            "Restart is fail-closed until broker-state recovery is implemented; "
+            "use a fresh database only if you intentionally abandon that paper run."
+        )
+    broker = PaperBroker(starting_equity=starting_equity)
+    engine = PaperTradingEngine(broker, trade_store, instrument_specs=instrument_specs)
+    collector = LiveCandleCollector(candle_store, provider=provider)
+    return PaperMarketRuntime(collector, candle_store, engine, symbols, interval=interval)
+
+
+def build_binance_paper_runtime(
+    database_path: str,
+    symbols: Iterable[str],
+    starting_equity: float = 10_000.0,
+    interval: str = "1m",
+    fee_rate: float = 0.001,
+    slippage_rate: float = 0.0005,
+    provider=None,
+) -> PaperMarketRuntime:
+    """Resolve live Binance spot filters, then construct a long-only paper runtime."""
+    from .providers import BinancePublicData
+    data_provider = provider or BinancePublicData()
+    normalized = tuple(dict.fromkeys(s.upper().strip() for s in symbols if s.strip()))
+    specs = {
+        symbol: data_provider.fetch_instrument_spec(symbol, fee_rate, slippage_rate)
+        for symbol in normalized
+    }
+    return build_paper_runtime(
+        database_path, normalized, specs, starting_equity, interval, provider=data_provider,
+    )

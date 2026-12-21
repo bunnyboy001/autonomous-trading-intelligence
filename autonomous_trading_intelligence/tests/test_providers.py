@@ -1,0 +1,109 @@
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import patch
+
+from autonomous_trading.providers import BinancePublicData, MarketDataError
+from autonomous_trading.data_pipeline import download_binance_csv
+
+
+class ProviderTests(unittest.TestCase):
+    def setUp(self):
+        self.provider = BinancePublicData(pause_seconds=0)
+
+    def test_parses_kline_row(self):
+        row = [1767225600000, "100", "105", "99", "103", "12"]
+        candle = self.provider._to_candle(row)
+        self.assertEqual(candle.timestamp, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        self.assertEqual(candle.close, 103)
+
+    def test_rejects_invalid_kline(self):
+        row = [1767225600000, "100", "90", "95", "98", "10"]
+        with self.assertRaises(MarketDataError):
+            self.provider._to_candle(row)
+
+    def test_validates_interval_and_limit(self):
+        with self.assertRaises(ValueError):
+            self.provider.fetch_klines("BTCUSDT", "7m", 10)
+        with self.assertRaises(ValueError):
+            self.provider.fetch_klines("BTCUSDT", "1h", 2000)
+
+    def test_fetch_klines_uses_read_only_public_endpoint(self):
+        fake = [[1767225600000, "100", "105", "99", "103", "12"]]
+        with patch.object(self.provider, "_request", return_value=fake) as request:
+            candles = self.provider.fetch_klines("BTCUSDT", "1h", 1)
+        self.assertEqual(len(candles), 1)
+        params = request.call_args.args[0]
+        self.assertEqual(params["symbol"], "BTCUSDT")
+        self.assertEqual(params["interval"], "1h")
+
+    def test_fetch_klines_excludes_forming_candle(self):
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        closed = [now_ms - 120_000, "100", "105", "99", "103", "12", now_ms - 60_000]
+        forming = [now_ms - 30_000, "103", "108", "101", "106", "15", now_ms + 30_000]
+        with patch.object(self.provider, "_request", return_value=[closed, forming]):
+            candles = self.provider.fetch_klines("BTCUSDT", "1m", 2)
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(candles[0].close, 103)
+
+    def test_download_writes_manifest_and_validated_csv(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        import json
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        rows = tuple(
+            __import__("autonomous_trading.market_data", fromlist=["Candle"]).Candle(
+                start.replace(hour=i), 100, 105, 99, 103, 12
+            )
+            for i in range(3)
+        )
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "BTCUSDT_1h.csv"
+            with patch("autonomous_trading.data_pipeline.BinancePublicData.fetch_history",
+                       return_value=rows):
+                result = download_binance_csv("BTCUSDT", "1h", 3, target)
+            manifest_path = Path(result["manifest_path"])
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(manifest["candles_downloaded"], 3)
+            self.assertTrue(target.exists())
+            self.assertEqual(manifest["quality"]["gaps_detected"], 0)
+
+    def test_fetch_history_paginates_backwards_from_latest_page(self):
+        from autonomous_trading.market_data import Candle
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        newest_page = tuple(
+            Candle(start.replace(hour=0) + __import__("datetime").timedelta(hours=i + 1000),
+                   100, 105, 99, 103, 12)
+            for i in range(1000)
+        )
+        older_page = (Candle(start + __import__("datetime").timedelta(hours=999),
+                             100, 105, 99, 103, 12),)
+        with patch.object(self.provider, "fetch_klines", side_effect=[newest_page, older_page]) as fetch:
+            candles = self.provider.fetch_history("BTCUSDT", "1h", 1001)
+        self.assertEqual(len(candles), 1001)
+        self.assertLess(candles[0].timestamp, candles[-1].timestamp)
+        self.assertEqual(fetch.call_args.kwargs["end_time_ms"],
+                         int(newest_page[0].timestamp.timestamp() * 1000) - 1)
+
+    def test_fetch_history_rejects_more_than_ten_thousand(self):
+        with self.assertRaises(ValueError):
+            self.provider.fetch_history("BTCUSDT", "1h", 10001)
+
+    def test_fetch_last_price_parses_public_ticker(self):
+        with patch.object(self.provider, "_request_payload", return_value={"symbol": "BTCUSDT", "price": "65000.5"}):
+            self.assertEqual(self.provider.fetch_last_price("BTCUSDT"), 65000.5)
+
+    def test_fetch_instrument_spec_uses_exchange_filters_and_explicit_cost_assumptions(self):
+        payload = {"symbols": [{"symbol": "BTCUSDT", "status": "TRADING", "filters": [
+            {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+            {"filterType": "LOT_SIZE", "stepSize": "0.00001", "minQty": "0.00001", "maxQty": "9000"},
+        ]}]}
+        with patch.object(self.provider, "_request_payload", return_value=payload):
+            spec = self.provider.fetch_instrument_spec("BTCUSDT", fee_rate=0.001, slippage_rate=0.0005)
+        self.assertEqual(spec.tick_size, 0.01)
+        self.assertEqual(spec.quantity_step, 0.00001)
+        self.assertEqual(spec.fee_rate, 0.001)
+        self.assertEqual(spec.slippage_rate, 0.0005)
+
+
+if __name__ == "__main__":
+    unittest.main()
