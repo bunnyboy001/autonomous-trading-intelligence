@@ -38,5 +38,8 @@ jobs:
             autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/README.md
             autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/backtest.json
             autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/validation.json
+            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/README.md
+            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/backtest.json
+            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/validation.json
           if-no-files-found: warn
           retention-days: 7

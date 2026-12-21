@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from dataclasses import dataclass
+from math import isfinite
 from .features import build_features
 from .market_data import Candle
 from .models import Side
@@ -15,6 +16,48 @@ class BacktestConfig:
     fee_rate: float = 0.0005
     slippage_rate: float = 0.0002
     minimum_reward_risk: float = 2.0
+
+    def __post_init__(self):
+        if (not all(isfinite(x) for x in (
+                self.initial_equity, self.risk_fraction, self.fee_rate,
+                self.slippage_rate, self.minimum_reward_risk))
+                or self.initial_equity <= 0 or not 0 < self.risk_fraction <= 0.02
+                or not 0 <= self.fee_rate < 1 or not 0 <= self.slippage_rate < 1
+                or self.minimum_reward_risk <= 0):
+            raise ValueError("Invalid backtest configuration")
+
+
+def _exit_at_open(side: Side, stop: float, target: float, price: float):
+    if side is Side.LONG:
+        if price <= stop:
+            return price, "stop"
+        if price >= target:
+            return target, "target"
+    else:
+        if price >= stop:
+            return price, "stop"
+        if price <= target:
+            return target, "target"
+    return None
+
+
+def _exit_in_bar(side: Side, stop: float, target: float, bar: Candle):
+    stop_hit = bar.low <= stop if side is Side.LONG else bar.high >= stop
+    target_hit = bar.high >= target if side is Side.LONG else bar.low <= target
+    if stop_hit:
+        return stop, "stop"
+    if target_hit:
+        return target, "target"
+    return None
+
+
+def _quantity_for_stop_risk(
+    budget: float, side: Side, entry: float, stop: float, config: BacktestConfig,
+) -> float:
+    stop_fill = stop * (1 - config.slippage_rate if side is Side.LONG else 1 + config.slippage_rate)
+    price_loss = entry - stop_fill if side is Side.LONG else stop_fill - entry
+    costs = (entry + stop_fill) * config.fee_rate
+    return budget / (price_loss + costs)
 
 
 @dataclass(frozen=True)
@@ -53,12 +96,10 @@ def run_backtest(
 ) -> BacktestResult:
     if strategy_name not in {"trend_breakout", "mean_reversion"}:
         raise ValueError("Unknown strategy")
-    if config.initial_equity <= 0 or not 0 < config.risk_fraction <= 0.02:
-        raise ValueError("Invalid equity or risk fraction")
-    if config.fee_rate < 0 or config.slippage_rate < 0:
-        raise ValueError("Fees and slippage cannot be negative")
     if len(candles) < 60:
         raise ValueError("At least 60 candles are required for warm-up and testing")
+    if any(a.timestamp >= b.timestamp for a, b in zip(candles, candles[1:])):
+        raise ValueError("Candles must be strictly chronological and unique")
     if not isinstance(start_index, int) or start_index < 1 or start_index >= len(candles):
         raise ValueError("start_index must be an integer within the candle range")
 
@@ -69,83 +110,72 @@ def run_backtest(
     trades: list[Trade] = []
     position = None
 
+    def close_position(bar: Candle, exit_price: float, exit_reason: str) -> None:
+        nonlocal equity, peak, max_dd, position
+        if position["side"] is Side.LONG:
+            actual_exit = exit_price * (1 - config.slippage_rate)
+            gross = (actual_exit - position["entry"]) * position["quantity"]
+        else:
+            actual_exit = exit_price * (1 + config.slippage_rate)
+            gross = (position["entry"] - actual_exit) * position["quantity"]
+        fees = config.fee_rate * (position["entry"] + actual_exit) * position["quantity"]
+        net = gross - fees
+        equity += net
+        trades.append(Trade(
+            position["strategy"], position["side"].value,
+            position["entry_time"], bar.timestamp.isoformat(),
+            position["entry"], actual_exit, position["quantity"],
+            gross, fees, net, exit_reason
+        ))
+        position = None
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - equity) / peak)
+
     for i in range(start_index, len(features)):
         bar = features[i].candle
-
-        # Manage any existing position before considering a new signal.
         if position is not None:
-            exit_price = None
-            exit_reason = ""
-            if position["side"] is Side.LONG:
-                stop_hit = bar.low <= position["stop"]
-                target_hit = bar.high >= position["target"]
-            else:
-                stop_hit = bar.high >= position["stop"]
-                target_hit = bar.low <= position["target"]
+            opening_exit = _exit_at_open(position["side"], position["stop"], position["target"], bar.open)
+            if opening_exit:
+                close_position(bar, *opening_exit)
 
-            # If both levels trade inside one OHLC bar, assume the adverse stop was hit first.
-            if stop_hit:
-                # A stop crossed by the bar open is filled at the worse opening
-                # price, not at the unavailable stop level.
-                if position["side"] is Side.LONG:
-                    exit_price = min(position["stop"], bar.open)
-                else:
-                    exit_price = max(position["stop"], bar.open)
-                exit_reason = "stop"
-            elif target_hit:
-                exit_price, exit_reason = position["target"], "target"
-
-            if exit_price is not None:
-                if position["side"] is Side.LONG:
-                    actual_exit = exit_price * (1 - config.slippage_rate)
-                    gross = (actual_exit - position["entry"]) * position["quantity"]
-                else:
-                    actual_exit = exit_price * (1 + config.slippage_rate)
-                    gross = (position["entry"] - actual_exit) * position["quantity"]
-                fees = config.fee_rate * (
-                    position["entry"] * position["quantity"] +
-                    actual_exit * position["quantity"]
-                )
-                net = gross - fees
-                equity += net
-                trades.append(Trade(
-                    position["strategy"], position["side"].value,
-                    position["entry_time"], bar.timestamp.isoformat(),
-                    position["entry"], actual_exit, position["quantity"],
-                    gross, fees, net, exit_reason
-                ))
-                position = None
-                peak = max(peak, equity)
-                if peak > 0:
-                    max_dd = max(max_dd, (peak - equity) / peak)
-
-        # Signal from completed previous bar; enter at current bar open to avoid look-ahead.
+        # Only opening prices and prior completed signals are available here.
         if position is None and i >= 1:
             signal_row = features[i - 1]
             signal = (trend_breakout(signal_row) if strategy_name == "trend_breakout"
                       else mean_reversion(signal_row))
-            if signal is None or signal.reward_risk < config.minimum_reward_risk:
-                continue
+            if signal is not None and signal.reward_risk >= config.minimum_reward_risk:
+                entry_ref = bar.open
+                if signal.side is Side.LONG:
+                    entry = entry_ref * (1 + config.slippage_rate)
+                    stop = entry - signal.stop_distance
+                    target = entry + signal.stop_distance * signal.reward_risk
+                else:
+                    entry = entry_ref * (1 - config.slippage_rate)
+                    stop = entry + signal.stop_distance
+                    target = entry - signal.stop_distance * signal.reward_risk
+                if all(isfinite(x) and x > 0 for x in (entry, stop, target, signal.stop_distance, equity)):
+                    quantity = _quantity_for_stop_risk(equity * config.risk_fraction, signal.side, entry, stop, config)
+                    position = {
+                        "side": signal.side, "entry": entry, "stop": stop, "target": target,
+                        "quantity": quantity, "strategy": signal.strategy,
+                        "entry_time": bar.timestamp.isoformat()
+                    }
 
-            entry_ref = bar.open
-            if signal.side is Side.LONG:
-                entry = entry_ref * (1 + config.slippage_rate)
-                stop = entry - signal.stop_distance
-                target = entry + signal.stop_distance * signal.reward_risk
+        if position is not None:
+            intrabar_exit = (_exit_at_open(position["side"], position["stop"], position["target"], bar.open)
+                             or _exit_in_bar(position["side"], position["stop"], position["target"], bar))
+            if intrabar_exit:
+                close_position(bar, *intrabar_exit)
             else:
-                entry = entry_ref * (1 - config.slippage_rate)
-                stop = entry + signal.stop_distance
-                target = entry - signal.stop_distance * signal.reward_risk
-
-            risk_budget = equity * config.risk_fraction
-            quantity = risk_budget / signal.stop_distance
-            if quantity <= 0 or not all(map(lambda x: x > 0, (entry, stop, target))):
-                continue
-            position = {
-                "side": signal.side, "entry": entry, "stop": stop, "target": target,
-                "quantity": quantity, "strategy": signal.strategy,
-                "entry_time": bar.timestamp.isoformat()
-            }
+                direction = 1 if position["side"] is Side.LONG else -1
+                mark_exit = bar.close * (1 - direction * config.slippage_rate)
+                gross = direction * (mark_exit - position["entry"]) * position["quantity"]
+                fees = config.fee_rate * (position["entry"] + mark_exit) * position["quantity"]
+                marked_equity = equity + gross - fees
+                peak = max(peak, marked_equity)
+                if peak > 0:
+                    max_dd = max(max_dd, (peak - marked_equity) / peak)
 
     # Mark any final open position at the last close; no future bar is assumed.
     if position is not None:

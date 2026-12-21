@@ -94,6 +94,51 @@ class PortfolioBacktestTests(unittest.TestCase):
                 {"BTC": candles()}, strategy_names=("unknown_strategy",)
             )
 
+    def test_entry_bar_stop_is_cost_inclusive(self):
+        rows = candles()
+        rows[1] = Candle(rows[1].timestamp, 100, 111, 94, 100, 100)
+        first = rows[0].timestamp
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp == first else None
+        config = PortfolioConfig(backtest=BacktestConfig(fee_rate=.001, slippage_rate=.001))
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest({"BTC": rows}, ("trend_breakout",), config)
+        self.assertEqual(result.trade_count, 1)
+        self.assertEqual(result.trades[0].exit_reason, "stop")
+        self.assertEqual(result.trades[0].entry_time, result.trades[0].exit_time)
+        self.assertAlmostEqual(result.trades[0].net_pnl, -25.0)
+
+    def test_intrabar_exit_does_not_release_capital_at_bar_open(self):
+        first = candles()
+        second = candles()
+        second[2] = Candle(second[2].timestamp, 100, 101, 94, 100, 100)
+        def signal(_, row):
+            if row.candle.timestamp == first[0].timestamp and row.candle.close == first[0].close:
+                return fixed_signal()
+            if row.candle.timestamp == first[1].timestamp:
+                return fixed_signal()
+            return None
+        config = PortfolioConfig(
+            backtest=BacktestConfig(fee_rate=0, slippage_rate=0), max_positions=1
+        )
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest({"BTC": first, "ETH": second}, ("trend_breakout",), config)
+        self.assertEqual(result.trade_count, 1)
+        self.assertEqual(result.trades[0].symbol, "ETH")
+        self.assertGreater(result.rejected_entries, 0)
+
+    def test_open_gap_stop_fills_at_worse_open(self):
+        rows = candles()
+        rows[2] = Candle(rows[2].timestamp, 90, 91, 89, 90, 100)
+        first = rows[0].timestamp
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp == first else None
+        config = PortfolioConfig(backtest=BacktestConfig(fee_rate=0, slippage_rate=0))
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest({"BTC": rows}, ("trend_breakout",), config)
+        self.assertEqual(result.trades[0].exit_reason, "stop")
+        self.assertEqual(result.trades[0].exit_price, 90)
+
 
 if __name__ == "__main__":
     unittest.main()

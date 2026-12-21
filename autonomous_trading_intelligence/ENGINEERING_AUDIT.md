@@ -13,22 +13,24 @@ security assessment; the remaining inventory and verification are still due.
 
 The prior README's 105-test claim was historical: the baseline on this checkout
 was 112 passing tests. That is not independent confirmation of every milestone.
-The checked-in synthetic backtest and walk-forward commands reproduced the
-documented trade count and rounded performance figures before simulation fixes.
-Those figures remain synthetic and are subject to the defects listed below.
+The original checked-in synthetic backtest and walk-forward commands reproduced
+their documented figures before simulation fixes. They are retained as a
+historical record; corrected outputs are in `research_runs/synthetic_event_order_2026-12-21/`.
+Neither run uses real market data or validates a strategy.
 The notebook and documentation describe a temporary Colab workflow; they are
 not evidence that a continuous forward session is operating. Do not rely on the
 current prototype for unattended paper trading.
 
 ## Highest-priority gaps
 
-- **Simulation correctness:** The single-market backtest does not check stops or
-  targets on its entry candle. The portfolio backtest processes a candle's full
-  high/low exits before allocating entries at that same candle's open, and also
-  skips exit checks for new positions on their entry candle. Both can bias
-  results. Position sizing in these research backtests does not include fees in
-  the initial risk budget; drawdown measures are realized, not marked-to-market.
-  Existing reports are historical smoke-test outputs, not validated evidence.
+- **Simulation correctness:** Both research backtesters now distinguish opening
+  gap exits from later intrabar exits, check entry bars, and size at the stop
+  including assumed fees and slippage. Stop gaps can exceed that budget.
+  Single-market drawdown includes candle-close marks, not intrabar extremes;
+  portfolio drawdown remains realized-only. The portfolio uses a union of
+  opening timestamps and does not model asynchronous overlapping candle
+  durations. Contract point values remain assumed, not verified.
+  Reports are historical smoke-test outputs, not validated evidence.
 - **Forward safety:** Startup history must not be traded as new data; current
   ticker prices must not silently fall back to candle closes. These safeguards
   and a missed-candle stop are implemented in the first batch. Missed candles
@@ -65,9 +67,11 @@ current prototype for unattended paper trading.
 
 1. Establish CI and prevent startup-history entries, ticker fallback and unsafe
    account resets; stop on missed candles. Preserve paper-only operation.
-2. Correct event ordering, entry-bar stops, gap fills, cost-inclusive sizing
-   and marked-equity drawdown in both backtesters; add regression tests and
-   regenerate clearly labelled synthetic reports.
+2. Continue simulation hardening: implement synchronized marked-equity
+   portfolio drawdown and daily loss, verified instrument specifications and
+   safe handling of asynchronous bars. Event ordering, entry-bar stops, gap
+   fills and cost-inclusive sizing were corrected with regression tests and a
+   new labelled synthetic report.
 3. Implement atomic durable event, cursor, position, equity and risk state;
    single-runner protection; complete decision auditing; replay only for
    state recovery, never as live forward trades. Test crashes and restarts.

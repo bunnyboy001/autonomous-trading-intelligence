@@ -2,6 +2,10 @@
 
 This run validates the backtest and walk-forward reporting pipeline only.
 
+**Historical record:** these reports were generated before the event-ordering
+and cost-inclusive sizing corrections. The commands below now produce different
+results. See `../synthetic_event_order_2026-12-21/` for the corrected smoke run.
+
 **The 3,000 OHLCV bars are generated synthetic data, not exchange history.**
 The return and profit-factor figures below must not be interpreted as evidence
 of a real-market edge or expected future returns.

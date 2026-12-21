@@ -260,11 +260,11 @@ write_json_report(report, "reports/BTCUSDT_validation.json")
 ```
 
 Metrics include average and median fold return, percentage of positive folds,
-worst fold return, worst fold realized drawdown, total trades and aggregate
+worst fold return, worst fold candle-close marked drawdown, total trades and aggregate
 profit factor. Screening labels are deliberately conservative and are not
 live-trading approvals. Fixed parameters are not trained or optimized here;
 proper nested walk-forward parameter selection, multiple-market validation,
-continuous portfolio equity and mark-to-market drawdown remain future work.
+continuous portfolio equity and portfolio mark-to-market drawdown remain future work.
 
 
 CLI validation alternative:
@@ -582,4 +582,4 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 
 The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It refuses to restart a database with any paper order history until full broker-state recovery exists. Live orders remain impossible through this codebase.
 
-A synthetic pipeline smoke test is retained under `research_runs/synthetic_smoke_2026-12-21/`. It is not real-market evidence. The current execution environment could not resolve external DNS during the live connectivity probe, so actual live-feed health and real-market backtest results remain unverified here.
+Synthetic pipeline smoke tests are retained under `research_runs/`. The original run predates execution fixes; the corrected run is in `synthetic_event_order_2026-12-21/`. Neither is real-market evidence. Actual live-feed health and real-market backtest results remain unverified here.

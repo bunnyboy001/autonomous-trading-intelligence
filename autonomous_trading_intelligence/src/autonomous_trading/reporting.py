@@ -59,6 +59,8 @@ def build_report(
         "limitations": [
             "Historical simulation is not a prediction or guarantee of future results.",
             "OHLCV bars cannot reveal the exact intrabar path; stop-first is assumed when stop and target are both touched.",
+            "Drawdown includes open-position marks at candle closes, but not intrabar equity extremes.",
+            "Risk sizing includes estimated stop-fill slippage and fees, but a stop gap can exceed the risk budget.",
             "Results depend on the supplied data, fees, slippage, strategy rules and instrument specifications.",
             "This report does not establish live execution quality or profitability.",
         ],
@@ -82,7 +84,7 @@ def write_trade_csv(result: BacktestResult, path: str | Path) -> None:
         "exit_price", "quantity", "gross_pnl", "fees", "net_pnl", "exit_reason",
     )
     with target.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         for trade in result.trades:
             writer.writerow(asdict(trade))
@@ -121,6 +123,7 @@ def build_portfolio_report(
         "limitations": [
             "Simulation only; no broker or live execution connection.",
             "OHLCV-only fills use conservative stop-first handling when both levels are touched.",
+            "Stop-risk sizing includes estimated fees and slippage; gaps may cause larger losses.",
             "Drawdown is based on realized equity changes and does not include intrabar mark-to-market drawdown.",
             "Each instrument permits at most one open position; contract point values are assumed to be 1.",
             "Asynchronous markets are processed on the union of timestamps; no synthetic candles are created.",

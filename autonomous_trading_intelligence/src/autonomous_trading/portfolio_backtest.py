@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import isfinite
 
-from .backtest import BacktestConfig, Trade
+from .backtest import BacktestConfig, _exit_at_open, _exit_in_bar, _quantity_for_stop_risk
 from .features import build_features
 from .market_data import Candle
 from .models import Side
@@ -115,6 +115,30 @@ def run_portfolio_backtest(
     day_start_equity = equity
     realized_today = 0.0
 
+    def close_position(symbol, timestamp, raw_exit, reason):
+        nonlocal equity, realized_today, peak, max_dd
+        pos = positions.pop(symbol)
+        actual_exit = raw_exit * (
+            1 - config.backtest.slippage_rate
+            if pos["side"] is Side.LONG else 1 + config.backtest.slippage_rate
+        )
+        gross = (
+            (actual_exit - pos["entry"]) * pos["quantity"]
+            if pos["side"] is Side.LONG else (pos["entry"] - actual_exit) * pos["quantity"]
+        )
+        fees = config.backtest.fee_rate * (pos["entry"] + actual_exit) * pos["quantity"]
+        net = gross - fees
+        equity += net
+        realized_today += net
+        trades.append(PortfolioTrade(
+            symbol, pos["strategy"], pos["side"].value,
+            pos["entry_time"], timestamp.isoformat(), pos["entry"],
+            actual_exit, pos["quantity"], pos["risk"], gross, fees, net, reason
+        ))
+        peak = max(peak, equity)
+        if peak > 0:
+            max_dd = max(max_dd, (peak - equity) / peak)
+
     for timestamp in timeline:
         current_day = timestamp.astimezone(timezone.utc).date()
         if current_day != day_key:
@@ -122,45 +146,13 @@ def run_portfolio_backtest(
             day_start_equity = equity
             realized_today = 0.0
 
-        # Exit processing precedes new entries at the same timestamp.
+        # Only opening prices can release capital before the entry decisions.
         for symbol, _, row in by_time[timestamp]:
             pos = positions.get(symbol)
-            if pos is None:
-                continue
-            bar = row.candle
-            if pos["side"] is Side.LONG:
-                stop_hit, target_hit = bar.low <= pos["stop"], bar.high >= pos["target"]
-            else:
-                stop_hit, target_hit = bar.high >= pos["stop"], bar.low <= pos["target"]
-            if not stop_hit and not target_hit:
-                continue
-            reason = "stop" if stop_hit else "target"
-            raw_exit = pos["stop"] if stop_hit else pos["target"]
-            actual_exit = raw_exit * (
-                1 - config.backtest.slippage_rate
-                if pos["side"] is Side.LONG
-                else 1 + config.backtest.slippage_rate
-            )
-            gross = (
-                (actual_exit - pos["entry"]) * pos["quantity"]
-                if pos["side"] is Side.LONG
-                else (pos["entry"] - actual_exit) * pos["quantity"]
-            )
-            fees = config.backtest.fee_rate * (
-                pos["entry"] * pos["quantity"] + actual_exit * pos["quantity"]
-            )
-            net = gross - fees
-            equity += net
-            realized_today += net
-            trades.append(PortfolioTrade(
-                symbol, pos["strategy"], pos["side"].value,
-                pos["entry_time"], timestamp.isoformat(), pos["entry"],
-                actual_exit, pos["quantity"], pos["risk"], gross, fees, net, reason
-            ))
-            del positions[symbol]
-            peak = max(peak, equity)
-            if peak > 0:
-                max_dd = max(max_dd, (peak - equity) / peak)
+            if pos is not None:
+                opening_exit = _exit_at_open(pos["side"], pos["stop"], pos["target"], row.candle.open)
+                if opening_exit:
+                    close_position(symbol, timestamp, *opening_exit)
 
         # Build candidates from the previous completed candle; enter at this bar open.
         candidates = []
@@ -205,15 +197,23 @@ def run_portfolio_backtest(
                 if candidate.side is Side.LONG
                 else entry - stop_distance * candidate.reward_risk
             )
-            quantity = allowed_risk / stop_distance
-            if not all(isfinite(x) and x > 0 for x in (entry, stop, target, quantity)):
+            if not all(isfinite(x) and x > 0 for x in (entry, stop, target, stop_distance)):
                 rejected += 1
                 continue
+            quantity = _quantity_for_stop_risk(allowed_risk, candidate.side, entry, stop, config.backtest)
             positions[symbol] = {
                 "side": candidate.side, "entry": entry, "stop": stop,
                 "target": target, "quantity": quantity, "risk": allowed_risk,
                 "strategy": candidate.strategy, "entry_time": timestamp.isoformat(),
             }
+
+        for symbol, _, row in by_time[timestamp]:
+            pos = positions.get(symbol)
+            if pos is not None:
+                intrabar_exit = (_exit_at_open(pos["side"], pos["stop"], pos["target"], row.candle.open)
+                                 or _exit_in_bar(pos["side"], pos["stop"], pos["target"], row.candle))
+                if intrabar_exit:
+                    close_position(symbol, timestamp, *intrabar_exit)
 
     # Close remaining positions at each instrument's final available close.
     for symbol, pos in list(positions.items()):
