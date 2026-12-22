@@ -67,5 +67,5 @@ def test_rejects_negative_nights_and_bad_spec():
             exit_bid=2301, exit_ask=2301.1,
             holding_nights=-1, spec=valid,
         )
-    with pytest.raises(ValueError, match="non-negative"):
+    with pytest.raises(ValueError, match="finite"):
         ExnessExecutionSpec("XAUUSDm", 100, 3.5, 0.05, -2, float("nan"))
