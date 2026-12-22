@@ -109,6 +109,69 @@ Direct REST probes also failed DNS for `data-api.binance.vision`,
 HTTP were not attempted for them. No genuine market event or forward paper
 decision was verified in those probes.
 
+## Independent public-provider diagnostics and REST failover
+
+The provider diagnostic tests the following unauthenticated public market
+endpoints independently:
+
+| Provider | REST host | WebSocket host | Quote |
+|---|---|---|---|
+| Binance | `data-api.binance.vision` | `data-stream.binance.vision:443` | USDT |
+| Bybit | `api.bybit.com` | `stream.bybit.com` | USDT |
+| Kraken | `api.kraken.com` | `ws.kraken.com` | USD |
+| Coinbase Exchange / Advanced Trade | `api.exchange.coinbase.com` | `advanced-trade-ws.coinbase.com` | USD |
+
+The requests follow the official [Binance Spot REST](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints)
+and [WebSocket](https://developers.binance.com/en/docs/products/spot/web-socket-streams),
+[Bybit V5 Kline REST](https://bybit-exchange.github.io/docs/v5/market/kline)
+and [public WebSocket Kline](https://bybit-exchange.github.io/docs/v5/websocket/public/kline),
+[Kraken OHLC REST](https://docs.kraken.com/api/docs/rest-api/get-ohlc-data)
+and [WebSocket v2 OHLC](https://docs.kraken.com/exchange/api-reference/unified-ws/ohlc),
+and [Coinbase Exchange candles REST](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles)
+and [Advanced Trade WebSocket candles](https://docs.cdp.coinbase.com/coinbase-business/advanced-trade-apis/websocket/websocket-channels)
+documentation.
+
+Run:
+
+```bash
+python -m autonomous_trading.cli diagnose-providers \
+  --timeout 4 --db data/provider_registry.sqlite
+python -m autonomous_trading.cli collect \
+  --provider auto-usdt --symbols BTCUSDT ETHUSDT SOLUSDT \
+  --interval 1m --db data/free_usdt_market.sqlite
+python -m autonomous_trading.cli collect \
+  --provider auto-usd --symbols BTCUSD ETHUSD SOLUSD \
+  --interval 1m --db data/free_usd_market.sqlite
+```
+
+The diagnostic makes direct connections without using proxy settings and emits
+DNS, TCP, certificate-verified TLS, HTTP or WebSocket handshake, subscription,
+and validated payload results separately, with observation timestamps and
+payload checksums. Its exit status is zero only when all advertised REST
+markets and WebSocket streams produced validated payloads; a successful DNS
+lookup, TLS connection or HTTP response alone is not healthy market data.
+Diagnostic samples and health are stored locally in the selected SQLite
+database, not committed to the repository.
+
+The collector's `auto-usdt` route compares Binance/Bybit; `auto-usd` compares
+Kraken/Coinbase. It adopts a secondary only after completed, aligned, fresh,
+contiguous candles overlap the stored source and pass the configured OHLC
+deviation bound. It fails closed without sufficient overlap or when prices
+conflict. USD and USDT are never mixed. These auto routes are REST collection
+only; the existing persistent paper runtimes still require the explicit
+Binance or Bybit runtime and are not yet wired to these USD adapters.
+Coinbase's Advanced Trade candles WebSocket publishes 5-minute buckets; its
+Exchange REST candles support the 1-minute collector interval.
+
+At 2026-12-22 04:49:04 UTC, all four providers' BTC, ETH and SOL REST hosts and
+WebSocket hosts failed DNS resolution in this execution environment. TCP, TLS,
+HTTP, WebSocket handshake/subscription, and market payload results were
+therefore not attempted. The diagnostic produced no real samples or
+cross-provider comparisons; no genuine market candles or forward paper
+decisions were verified. A DNS failure does not establish a provider outage or
+geographic restriction. Unit tests use synthetic fixtures and are not
+connectivity evidence.
+
 The Binance adapter is read-only. It tries these public REST hosts in order
 with at most two attempts per host for transient network, rate-limit and server
 errors; exponential backoff and numeric `Retry-After` delays are capped at two

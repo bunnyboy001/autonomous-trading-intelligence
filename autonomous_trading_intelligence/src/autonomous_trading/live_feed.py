@@ -344,7 +344,6 @@ class LiveCandleCollector:
                     canonical_rows, separators=(",", ":"), allow_nan=False,
                 ).encode("utf-8")).hexdigest()
                 source_name = getattr(self.provider, "candle_source_name", provider_name)
-                self.store.ensure_source(symbol, interval, source_name)
                 existing = self.store.load(symbol, interval, limit)
                 if existing and candles[-1].timestamp < existing[-1].timestamp:
                     raise MarketDataError("Provider returned older data than the stored latest candle")
@@ -355,13 +354,24 @@ class LiveCandleCollector:
                         raise MarketDataError("Provider revised an existing completed candle")
                     merged[timestamp] = candle
                 _validate_candles((merged[key] for key in sorted(merged)), seconds, observed)
+                prepare_source = getattr(self.provider, "prepare_source", None)
+                if callable(prepare_source):
+                    prepare_source(symbol, interval)
+                self.store.ensure_source(symbol, interval, source_name)
+                provenance_getter = getattr(self.provider, "provenance_for", None)
+                actual_provider = provenance_getter(symbol) if callable(provenance_getter) else provider_name
                 latest = candles[-1].timestamp.astimezone(timezone.utc)
                 lag = (observed - latest).total_seconds()
                 healthy = -1 <= lag <= seconds * self.maximum_lag_intervals
                 inserted = self.store.upsert(symbol, interval, candles)
+                if actual_provider != provider_name:
+                    for candle in candles:
+                        self.store.record_observation(
+                            symbol, interval, candle, actual_provider, observed
+                        )
                 message = "ok" if healthy else f"Latest completed candle is stale or future-dated (lag={lag:.1f}s)"
                 cycle = FeedCycle(symbol, len(candles), inserted, latest.isoformat(),
-                                  observed.isoformat(), healthy, message, provider_name,
+                                  observed.isoformat(), healthy, message, actual_provider,
                                   data_sha256)
             except Exception as exc:
                 cycle = FeedCycle(symbol, fetched_count, 0, observed_latest,

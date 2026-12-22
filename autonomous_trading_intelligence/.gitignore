@@ -7,3 +7,6 @@ data/processed/
 data/real_market_samples/
 reports/
 *.sqlite3
+*.sqlite
+*.sqlite3-*
+*.sqlite-*

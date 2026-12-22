@@ -1,21 +1,23 @@
 # Autonomous Trading Intelligence
 
-A zero-cost-first, paper-only research project. It includes public Binance and
-Bybit spot market-data collection, OHLCV validation, two rule-based research strategies,
+A zero-cost-first, paper-only research project. It includes public Binance,
+Bybit, Kraken and Coinbase spot market-data adapters, OHLCV validation, two rule-based research strategies,
 historical simulation, chronological validation, and restartable simulated
 paper execution. It does **not** connect to a trading account, submit live
 orders, or claim profitability.
 
 ## Current scope
-- Public, unauthenticated Binance and Bybit spot market data for crypto only.
+- Public, unauthenticated Binance, Bybit, Kraken and Coinbase spot market data
+  for crypto only.
 - Validated candle storage, historical CSV ingestion, and checksum manifests.
 - Trend-breakout and mean-reversion research rules with causal OHLCV features.
 - Cost-aware paper backtests, walk-forward folds, and fixed-rule chronological
   train/validation/test screening.
 - Restart recovery, idempotent signal processing, and portfolio risk controls
   for simulated paper orders.
-- Direct DNS/TCP/TLS/HTTP diagnostics for four public exchanges; a healthy
-  result requires validated completed market candles, not merely an HTTP response.
+- Direct DNS/TCP/TLS/HTTP/WebSocket diagnostics for four public exchanges; a
+  healthy result requires validated market payloads, not merely a successful
+  handshake or HTTP status.
 
 ## Important
 - Paper mode only. Live execution is intentionally absent.
@@ -25,7 +27,8 @@ orders, or claim profitability.
 
 ## Requirements
 - Python 3.11+
-- Runtime uses the Python standard library; pytest is needed for tests.
+- Runtime uses the Python standard library plus the pinned `websocket-client`
+  dependency for streaming and diagnostics; pytest is needed for tests.
 
 ## Test
 ```bash
@@ -159,13 +162,32 @@ report = download_binance_csv(
 print(report)
 ```
 
-The adapters cover Binance and Bybit public spot crypto only. They do not
-supply gold, equity-index, order-book depth, options GEX, or institutional
-order-flow data. Those markets need separate verified providers and instrument
-metadata. Both adapters are unit-tested with mocked responses; the current
-execution environment has not received or validated a real market response,
-so live connectivity and forward paper trading remain unverified. Do not mix
-USD and USDT quote markets as if they were identical.
+The public adapters also include Kraken and Coinbase USD spot 1-minute REST
+candles. Kraken uses its public OHLC endpoint; Coinbase uses Exchange product
+candles. Both implementations validate the returned pair/product, OHLCV,
+timestamps and completion state. Their public endpoints require no credentials.
+Coinbase Advanced Trade WebSocket candles are 5-minute buckets, not 1-minute;
+the separate Exchange REST endpoint is used for 1-minute historical candles.
+
+`diagnose-providers` independently probes each REST and WebSocket host for
+BTC, ETH and SOL, recording DNS, TCP, TLS, HTTP/handshake, subscription and
+payload outcomes with timestamps and checksums. `collect --provider auto-usdt`
+routes only between Binance and Bybit; `auto-usd` routes only between Kraken
+and Coinbase. A secondary is considered only after its candles pass timestamp,
+continuity, completeness and freshness checks and overlap existing stored
+candles within a strict price-deviation bound. USD and USDT are not interchangeable.
+Health is stored per provider, transport and instrument in the SQLite database.
+Multi-provider failover currently applies to REST candle collection only; the
+paper runtimes retain their explicit Binance or Bybit provider selection.
+
+The adapters, routing and diagnostics have synthetic-fixture tests only. On
+2026-12-22 at 04:49:04 UTC, the direct diagnostic failed DNS for all REST and
+WebSocket hosts tested across Binance, Bybit, Kraken and Coinbase. TCP, TLS,
+HTTP, WebSocket subscription and market payload stages were therefore not
+attempted; no genuine candle was received and no forward paper decision was
+verified. This is evidence about this environment's resolver path, not an
+exchange outage or geographic restriction. The sources do not provide gold,
+equity-index, order-book depth, options GEX or institutional order-flow data.
 
 
 ## Milestone 8: command-line backtesting and reproducible reports

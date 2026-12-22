@@ -28,6 +28,9 @@ class BinancePublicData:
     BASE_URLS = ("https://data-api.binance.vision", "https://api.binance.com",
                  "https://api1.binance.com", "https://api2.binance.com")
     provider_name = "Binance public spot REST API"
+    quote_currency = "USDT"
+    ROUTER_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+    WEBSOCKET_URL = "wss://data-stream.binance.vision:443/ws/{symbol_lower}@kline_1m"
     INTERVALS = {
         "1m", "3m", "5m", "15m", "30m",
         "1h", "2h", "4h", "6h", "8h", "12h",
@@ -270,6 +273,9 @@ class BybitPublicData:
         "12h": ("720", 43200), "1d": ("D", 86400), "1w": ("W", 604800),
     }
     provider_name = "Bybit public spot REST API"
+    quote_currency = "USDT"
+    ROUTER_SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+    WEBSOCKET_URL = "wss://stream.bybit.com/v5/public/spot"
 
     def __init__(
         self,
@@ -478,4 +484,150 @@ class BybitPublicData:
                 f"Unable to resolve Bybit spot instrument filters for {normalized}"
             ) from exc
         return spec
+
+
+class KrakenPublicData:
+    """Public Kraken spot OHLC data; product codes are quote-specific."""
+
+    BASE_URL = "https://api.kraken.com"
+    provider_name = "Kraken public spot REST API"
+    quote_currency = "USD"
+    ROUTER_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD")
+    WEBSOCKET_URL = "wss://ws.kraken.com/v2"
+    candle_source_name = "Kraken public spot USD"
+    INTERVALS = {"1m"}
+    PAIRS = {"BTCUSD": "XBTUSD", "ETHUSD": "ETHUSD", "SOLUSD": "SOLUSD"}
+    RESPONSE_PAIRS = {
+        "BTCUSD": {"XXBTZUSD", "XBTUSD"},
+        "ETHUSD": {"XETHZUSD", "ETHUSD"},
+        "SOLUSD": {"SOLUSD"},
+    }
+
+    def __init__(self, timeout_seconds: float = 10.0):
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _to_candle(row: list) -> Candle:
+        if not isinstance(row, list) or len(row) < 8:
+            raise MarketDataError("Malformed Kraken OHLC row")
+        try:
+            candle = Candle(
+                datetime.fromtimestamp(int(row[0]), timezone.utc),
+                float(row[1]), float(row[2]), float(row[3]),
+                float(row[4]), float(row[6]),
+            )
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            raise MarketDataError("Invalid Kraken OHLC values") from exc
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        if (not all(isfinite(x) for x in values) or min(values[:4]) <= 0
+                or candle.volume < 0
+                or candle.high < max(candle.open, candle.low, candle.close)
+                or candle.low > min(candle.open, candle.high, candle.close)):
+            raise MarketDataError("Invalid Kraken OHLCV values")
+        return candle
+
+    def fetch_klines(
+        self, symbol: str, interval: str = "1m", limit: int = 3,
+        start_time_ms: int | None = None, end_time_ms: int | None = None,
+    ) -> tuple[Candle, ...]:
+        if interval != "1m" or symbol not in self.PAIRS or not 1 <= limit <= 720:
+            raise ValueError("Kraken supports BTCUSD/ETHUSD/SOLUSD 1m candles, up to 720")
+        query = urlencode({"pair": self.PAIRS[symbol], "interval": 1})
+        request = Request(self.BASE_URL + "/0/public/OHLC?" + query,
+                          headers={"User-Agent": "AutonomousTradingIntelligence/1"})
+        try:
+            with urlopen(request, timeout=self.timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise MarketDataError(f"Kraken public OHLC request failed: {exc}") from exc
+        try:
+            if not isinstance(payload["error"], list) or payload["error"]:
+                raise MarketDataError(f"Kraken API error: {payload['error']}")
+            result = payload["result"]
+            pair_key = next(
+                (key for key in result if key in self.RESPONSE_PAIRS[symbol]), None,
+            )
+            if pair_key is None:
+                raise MarketDataError("Kraken response pair does not match requested symbol")
+            candles = tuple(self._to_candle(row) for row in result[pair_key])
+        except (KeyError, StopIteration, TypeError) as exc:
+            raise MarketDataError("Malformed Kraken OHLC response") from exc
+        observed = datetime.now(timezone.utc)
+        candles = tuple(c for c in candles if (observed - c.timestamp).total_seconds() >= 60)
+        if start_time_ms is not None:
+            candles = tuple(c for c in candles if c.timestamp.timestamp() * 1000 >= start_time_ms)
+        if end_time_ms is not None:
+            candles = tuple(c for c in candles if c.timestamp.timestamp() * 1000 <= end_time_ms)
+        candles = candles[-limit:]
+        if not candles:
+            raise MarketDataError("Kraken returned no completed candles")
+        return candles
+
+
+class CoinbasePublicData:
+    """Public Coinbase Exchange 1-minute candles keyed by USD products."""
+
+    BASE_URL = "https://api.exchange.coinbase.com"
+    provider_name = "Coinbase Exchange public REST API"
+    quote_currency = "USD"
+    ROUTER_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD")
+    WEBSOCKET_URL = "wss://advanced-trade-ws.coinbase.com"
+    candle_source_name = "Coinbase public spot USD"
+    INTERVALS = {"1m"}
+    PRODUCTS = {"BTCUSD": "BTC-USD", "ETHUSD": "ETH-USD", "SOLUSD": "SOL-USD"}
+
+    def __init__(self, timeout_seconds: float = 10.0):
+        self.timeout_seconds = timeout_seconds
+
+    @staticmethod
+    def _to_candle(row: list) -> Candle:
+        if not isinstance(row, list) or len(row) < 6:
+            raise MarketDataError("Malformed Coinbase candle row")
+        try:
+            candle = Candle(datetime.fromtimestamp(int(row[0]), timezone.utc),
+                            float(row[3]), float(row[2]), float(row[1]),
+                            float(row[4]), float(row[5]))
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            raise MarketDataError("Invalid Coinbase candle values") from exc
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        if (not all(isfinite(x) for x in values) or min(values[:4]) <= 0
+                or candle.volume < 0
+                or candle.high < max(candle.open, candle.low, candle.close)
+                or candle.low > min(candle.open, candle.high, candle.close)):
+            raise MarketDataError("Invalid Coinbase OHLCV values")
+        return candle
+
+    def fetch_klines(
+        self, symbol: str, interval: str = "1m", limit: int = 3,
+        start_time_ms: int | None = None, end_time_ms: int | None = None,
+    ) -> tuple[Candle, ...]:
+        if interval != "1m" or symbol not in self.PRODUCTS or not 1 <= limit <= 300:
+            raise ValueError("Coinbase supports BTCUSD/ETHUSD/SOLUSD 1m candles, up to 300")
+        now = datetime.now(timezone.utc)
+        end = end_time_ms / 1000 if end_time_ms is not None else int(now.timestamp())
+        start = start_time_ms / 1000 if start_time_ms is not None else end - max(limit + 1, 3) * 60
+        query = urlencode({
+            "granularity": 60,
+            "start": datetime.fromtimestamp(start, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
+        })
+        url = f"{self.BASE_URL}/products/{self.PRODUCTS[symbol]}/candles?{query}"
+        request = Request(url, headers={"User-Agent": "AutonomousTradingIntelligence/1",
+                                        "Accept": "application/json"})
+        try:
+            with urlopen(request, timeout=self.timeout_seconds) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise MarketDataError(f"Coinbase public candles request failed: {exc}") from exc
+        if not isinstance(payload, list):
+            raise MarketDataError("Malformed Coinbase candles response")
+        candles = tuple(sorted((self._to_candle(row) for row in payload),
+                               key=lambda candle: candle.timestamp))
+        observed = datetime.now(timezone.utc)
+        candles = tuple(c for c in candles if (observed - c.timestamp).total_seconds() >= 60)
+        if len(candles) > limit:
+            candles = candles[-limit:]
+        if not candles:
+            raise MarketDataError("Coinbase returned no completed candles")
+        return candles
 

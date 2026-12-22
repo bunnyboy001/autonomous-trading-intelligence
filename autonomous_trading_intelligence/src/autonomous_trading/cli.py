@@ -26,6 +26,9 @@ from .dataset_quality import sha256_file
 from .network_diagnostics import run_diagnostics
 from .websocket_diagnostics import diagnose_websocket
 from .binance_stream import BinanceKlineStream, WebSocketCandleCollector, SYMBOLS
+from .provider_registry import ProviderCapabilityRegistry, ValidatedFailoverProvider
+from .provider_diagnostics import diagnose_public_providers
+from .providers import CoinbasePublicData, KrakenPublicData
 
 
 INTERVAL_SECONDS = {
@@ -143,9 +146,9 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument("--candles", type=int, default=5000)
     download.add_argument("--output", required=True, help="destination OHLCV CSV")
 
-    collect = sub.add_parser("collect", help="collect completed public Binance or Bybit spot candles")
-    collect.add_argument("--provider", choices=("binance", "bybit"), default="binance")
-    collect.add_argument("--symbols", nargs="+", default=("BTCUSDT", "ETHUSDT", "SOLUSDT"))
+    collect = sub.add_parser("collect", help="collect completed public spot candles")
+    collect.add_argument("--provider", choices=("binance", "bybit", "auto-usdt", "auto-usd"), default="binance")
+    collect.add_argument("--symbols", nargs="+")
     collect.add_argument("--interval", default="1m", choices=tuple(INTERVAL_SECONDS))
     collect.add_argument("--poll-seconds", type=float, default=15)
     collect.add_argument("--cycles", type=int, default=1, help="0 means run continuously")
@@ -182,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
         "diagnose-websocket", help="probe the direct Binance WebSocket and subscription"
     )
     ws_diagnose.add_argument("--timeout", type=float, default=5.0)
+    provider_diagnose = sub.add_parser(
+        "diagnose-providers", help="independently probe Binance, Bybit, Kraken and Coinbase"
+    )
+    provider_diagnose.add_argument("--timeout", type=float, default=4.0)
+    provider_diagnose.add_argument("--db", default="data/provider_registry.sqlite")
     ws_paper = sub.add_parser(
         "paper-websocket", help="run buffered Binance 1m WebSocket paper trading"
     )
@@ -204,6 +212,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _provider_diagnostics_verified(report: dict) -> bool:
+    return all(
+        asset["market_data"]["status"] == "validated"
+        for venue in report["provider_reports"]
+        for asset in venue["rest_by_asset"].values()
+    ) and all(
+        result["websocket"]["status"] == "connected"
+        and result["subscription"]["status"] in (
+            "acknowledged", "implicit_path_subscription",
+        )
+        and result["market_data"]["status"] == "validated"
+        for venue in report["provider_reports"]
+        for result in venue["websocket_by_asset"].values()
+    )
+
+
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "diagnose-websocket":
@@ -211,6 +235,18 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2))
         return 0 if (result["subscription"]["status"] == "acknowledged"
                      and result["market_data"]["status"].startswith("validated_")) else 2
+    if args.command == "diagnose-providers":
+        registry = ProviderCapabilityRegistry(args.db)
+        report = diagnose_public_providers(args.timeout, registry)
+        report["persisted_provider_health"] = [
+            {
+                "provider": item.provider, "transport": item.transport, "symbol": item.symbol,
+                "state": item.state.value, "checked_at_utc": item.checked_at_utc,
+                "reason": item.reason, "data_sha256": item.data_sha256,
+            } for item in registry.list_health()
+        ]
+        print(json.dumps(report, indent=2))
+        return 0 if _provider_diagnostics_verified(report) else 2
     if args.command == "paper-websocket":
         if args.cycles < 0 or not 1 <= args.max_attempts <= 10:
             raise SystemExit("cycles must be >= 0 and max-attempts must be in [1, 10]")
@@ -338,10 +374,28 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     if args.command == "collect":
         store = CandleStore(args.db)
-        provider = BinancePublicData() if args.provider == "binance" else BybitPublicData()
+        if args.provider in ("auto-usdt", "auto-usd"):
+            symbols = args.symbols or (
+                ("BTCUSDT", "ETHUSDT", "SOLUSDT") if args.provider == "auto-usdt"
+                else ("BTCUSD", "ETHUSD", "SOLUSD")
+            )
+            quote = "USDT" if args.provider == "auto-usdt" else "USD"
+            providers = (
+                (BinancePublicData(), BybitPublicData()) if quote == "USDT"
+                else (KrakenPublicData(), CoinbasePublicData())
+            )
+            registry = ProviderCapabilityRegistry(store)
+            provider = ValidatedFailoverProvider(
+                providers, store, registry, quote_currency=quote,
+            )
+            if args.interval != "1m":
+                raise SystemExit("Validated multi-provider failover currently supports 1m only.")
+        else:
+            symbols = args.symbols or ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+            provider = BinancePublicData() if args.provider == "binance" else BybitPublicData()
         collector = LiveCandleCollector(store, provider=provider)
         max_cycles = None if args.cycles == 0 else args.cycles
-        results = collector.run(args.symbols, args.interval, args.poll_seconds, max_cycles)
+        results = collector.run(symbols, args.interval, args.poll_seconds, max_cycles)
         print(json.dumps([item.__dict__ for item in results], indent=2))
         print(f"SQLite feed store: {args.db}")
         return 0 if all(item.healthy for item in results) else 2

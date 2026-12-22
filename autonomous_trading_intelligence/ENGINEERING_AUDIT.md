@@ -61,6 +61,17 @@ resolved, established TCP and certificate-verified TLS 1.3, and received HTTP
 301. These tests describe this runtime's direct network path, not exchange
 availability elsewhere; proxy paths were not tested by this diagnostic.
 
+On 2026-12-22 at 04:49:04 UTC, `diagnose-providers` independently tested
+Binance REST `data-api.binance.vision` and WebSocket
+`data-stream.binance.vision:443`, Bybit `api.bybit.com` and
+`stream.bybit.com`, Kraken `api.kraken.com` and `ws.kraken.com`, and Coinbase
+Exchange REST `api.exchange.coinbase.com` and Advanced Trade WebSocket
+`advanced-trade-ws.coinbase.com`. DNS failed for every REST and WebSocket host
+for BTC, ETH and SOL. TCP, TLS, HTTP, WebSocket handshake, subscriptions and
+market payloads were not attempted; no market samples or provider comparisons
+were produced. This diagnoses the resolver path in this environment, not
+provider health, exchange downtime or a geographic restriction.
+
 ## Findings, severity-ranked
 
 ### Critical — no evidence supports live operation or strategy profitability
@@ -124,6 +135,16 @@ availability elsewhere; proxy paths were not tested by this diagnostic.
   mixing. These implementations are mock-tested only because market hosts
   still fail DNS here. Persisted per-host diagnostic evidence and generic
   non-WebSocket gap recovery remain incomplete.
+- Kraken and Coinbase public 1-minute USD REST adapters now validate OHLCV and
+  completed candles. A persistent provider registry tracks capability and
+  independent REST/WebSocket health by instrument. `diagnose-providers`
+  inspects all four providers and saves validated response samples with
+  provenance/checksums. `collect --provider auto-usdt|auto-usd` provides
+  same-quote REST fallback only after timestamp/continuity/freshness checks and
+  overlap comparison with stored candles; no USD/USDT mixing is allowed.
+  Synthetic tests pass, but DNS failure prevented live validation and failover
+  evidence. The paper runtimes are still limited to their Binance/Bybit
+  implementations; this provider router is not a forward paper runtime.
 - The new `diagnose-network` command records per-stage timestamps, DNS
   addresses, transport/TLS/HTTP outcomes and validated completed-candle
   evidence separately. It writes checksummed real samples only after response
