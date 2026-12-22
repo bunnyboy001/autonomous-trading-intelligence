@@ -40,6 +40,7 @@ class EngineSnapshot:
     mark_data_stale: bool = False
     peak_equity: float = 0.0
     drawdown_fraction: float = 0.0
+    daily_baseline_unavailable: bool = False
 
 
 class PaperTradingEngine:
@@ -199,6 +200,10 @@ class PaperTradingEngine:
             self._daily_baseline_unavailable = bool(self.broker.open_orders)
             self.persist_runtime_state()
 
+    def refresh_utc_day(self, timestamp: datetime) -> None:
+        """Apply a UTC day boundary even when no new candle decision is processed."""
+        self._roll_day_if_needed(timestamp)
+
     def _order_stop_risk(self, order: PaperOrder) -> float:
         spec = self.instrument_specs.get(order.symbol)
         if spec is None:
@@ -266,6 +271,7 @@ class PaperTradingEngine:
             mark_data_stale=stale,
             peak_equity=peak,
             drawdown_fraction=drawdown,
+            daily_baseline_unavailable=self._daily_baseline_unavailable,
         )
 
     def consider(

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .market_data import ingest_csv
-from .providers import BinancePublicData
+from .providers import BinancePublicData, BybitPublicData
 
 
 INTERVAL_SECONDS = {
@@ -21,16 +21,18 @@ INTERVAL_SECONDS = {
 }
 
 
-def download_binance_csv(
+def _download_provider_csv(
+    provider,
     symbol: str,
     interval: str,
     total_candles: int,
     output_path: str | Path,
+    interval_seconds: dict[str, int],
+    provider_name: str,
+    endpoint_class: str,
 ) -> dict:
-    """Download closed public spot candles and write CSV plus JSON provenance."""
-    if interval not in INTERVAL_SECONDS:
-        raise ValueError(f"Unsupported fixed-duration Binance interval: {interval}")
-    provider = BinancePublicData()
+    if interval not in interval_seconds:
+        raise ValueError(f"Unsupported fixed-duration interval for {provider_name}: {interval}")
     candles = provider.fetch_history(symbol, interval, total_candles)
     if not candles:
         raise RuntimeError("Provider returned no completed candles")
@@ -41,7 +43,7 @@ def download_binance_csv(
     observed = datetime.now(timezone.utc)
     if any(candle.timestamp.tzinfo is None or candle.timestamp.utcoffset() is None
            or (observed - candle.timestamp.astimezone(timezone.utc)).total_seconds()
-           < INTERVAL_SECONDS[interval] for candle in candles):
+           < interval_seconds[interval] for candle in candles):
         raise RuntimeError("Provider returned an incomplete, future or timezone-naive candle")
 
     destination = Path(output_path)
@@ -69,8 +71,13 @@ def download_binance_csv(
         digest = hashlib.sha256(temp_csv.read_bytes()).hexdigest()
         manifest = {
             "manifest_version": 1,
-            "provider": "Binance public spot REST API",
-            "endpoint_class": "public_klines_read_only",
+            "provider": provider_name,
+            "endpoint_class": endpoint_class,
+            "source_documentation": (
+                "https://bybit-exchange.github.io/docs/v5/market/kline"
+                if provider_name.startswith("Bybit")
+                else "https://developers.binance.com/docs/binance-spot-api-docs/rest-api/market-data-endpoints"
+            ),
             "symbol": symbol.upper(),
             "interval": interval,
             "candles_requested": total_candles,
@@ -115,3 +122,31 @@ def download_binance_csv(
         "manifest_path": str(manifest_path),
         "quality_report": validation.report,
     }
+
+
+def download_binance_csv(
+    symbol: str,
+    interval: str,
+    total_candles: int,
+    output_path: str | Path,
+) -> dict:
+    """Download Binance completed candles with a source manifest and checksum."""
+    return _download_provider_csv(
+        BinancePublicData(), symbol, interval, total_candles, output_path,
+        INTERVAL_SECONDS, "Binance public spot REST API", "public_klines_read_only",
+    )
+
+
+def download_bybit_csv(
+    symbol: str,
+    interval: str,
+    total_candles: int,
+    output_path: str | Path,
+) -> dict:
+    """Download Bybit completed spot candles with a source manifest and checksum."""
+    return _download_provider_csv(
+        BybitPublicData(), symbol, interval, total_candles, output_path,
+        {name: seconds for name, (_, seconds) in BybitPublicData.INTERVALS.items()},
+        BybitPublicData.provider_name,
+        "public_spot_kline_read_only",
+    )

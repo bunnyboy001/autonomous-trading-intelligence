@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 from urllib.error import HTTPError, URLError
 from unittest.mock import patch
 
-from autonomous_trading.providers import BinancePublicData, MarketDataError
-from autonomous_trading.data_pipeline import download_binance_csv
+from autonomous_trading.providers import BinancePublicData, BybitPublicData, MarketDataError
+from autonomous_trading.data_pipeline import download_binance_csv, download_bybit_csv
 
 
 class ProviderTests(unittest.TestCase):
@@ -259,6 +259,102 @@ class ProviderTests(unittest.TestCase):
                 patch("autonomous_trading.providers.time.sleep") as sleep:
             self.assertEqual(provider._request_payload("/test", {}), {"ok": True})
         sleep.assert_called_once_with(1.5)
+
+    def test_bybit_kline_parses_reverse_order_and_excludes_forming_candle(self):
+        provider = BybitPublicData()
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        current_hour_ms = now_ms // 3_600_000 * 3_600_000
+        older = current_hour_ms - 3_600_000
+        rows = [
+            [str(current_hour_ms), "102", "104", "101", "103", "12", "1236"],
+            [str(older), "100", "103", "99", "102", "10", "1020"],
+        ]
+        with patch.object(provider, "_request_payload", return_value={
+            "retCode": 0, "result": {"list": rows},
+        }) as request:
+            candles = provider.fetch_klines("BTCUSDT", "1h", 2)
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(candles[0].open, 100)
+        self.assertEqual(candles[0].timestamp.timestamp() * 1000, older)
+        params = request.call_args.args[1]
+        self.assertEqual(params["category"], "spot")
+        self.assertEqual(params["interval"], "60")
+
+    def test_bybit_kline_rejects_bad_schema_and_unsupported_interval(self):
+        provider = BybitPublicData()
+        with patch.object(provider, "_request_payload", return_value={
+            "retCode": 0, "result": {"list": "not-a-list"},
+        }):
+            with self.assertRaisesRegex(MarketDataError, "must be an array"):
+                provider.fetch_klines("BTCUSDT", "1h", 5)
+        with self.assertRaisesRegex(ValueError, "Unsupported Bybit interval"):
+            provider.fetch_klines("BTCUSDT", "3d", 5)
+
+    def test_bybit_public_ticker_and_spot_filters_are_validated(self):
+        provider = BybitPublicData()
+        with patch.object(provider, "_request_payload", return_value={
+            "retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "lastPrice": "65000.5"}]},
+        }):
+            self.assertEqual(provider.fetch_last_price("BTCUSDT"), 65000.5)
+        instrument_payload = {"retCode": 0, "result": {"list": [{
+            "symbol": "BTCUSDT", "status": "Trading",
+            "priceFilter": {"tickSize": "0.01"},
+            "lotSizeFilter": {
+                "qtyStep": "0.00001", "minOrderQty": "0.00001", "maxOrderQty": "9000",
+            },
+        }]}}
+        with patch.object(provider, "_request_payload", return_value=instrument_payload):
+            spec = provider.fetch_instrument_spec(
+                "BTCUSDT", fee_rate=0.001, slippage_rate=0.0005
+            )
+        self.assertEqual(spec.tick_size, 0.01)
+        self.assertEqual(spec.quantity_step, 0.00001)
+        self.assertEqual(spec.fee_rate, 0.001)
+        self.assertEqual(spec.slippage_rate, 0.0005)
+
+    def test_bybit_history_paginates_before_oldest_timestamp(self):
+        from datetime import timedelta
+        from autonomous_trading.market_data import Candle
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        newest = tuple(
+            Candle(start + timedelta(hours=1000 + i), 100, 105, 99, 103, 12)
+            for i in range(1000)
+        )
+        older = (Candle(start + timedelta(hours=999), 100, 105, 99, 103, 12),)
+        provider = BybitPublicData()
+        with patch.object(provider, "fetch_klines", side_effect=[newest, older]) as fetch:
+            result = provider.fetch_history("BTCUSDT", "1h", 1001)
+        self.assertEqual(len(result), 1001)
+        self.assertLess(result[0].timestamp, result[-1].timestamp)
+        self.assertEqual(
+            fetch.call_args.kwargs["end_time_ms"],
+            int(newest[0].timestamp.timestamp() * 1000) - 1,
+        )
+
+    def test_bybit_download_manifest_identifies_source_and_checksum(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from datetime import timedelta
+        import hashlib
+        import json
+        from autonomous_trading.market_data import Candle
+
+        start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        rows = tuple(
+            Candle(start + timedelta(hours=i), 100, 105, 99, 103, 12)
+            for i in range(3)
+        )
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "BTCUSDT_1h.csv"
+            with patch.object(BybitPublicData, "fetch_history", return_value=rows):
+                result = download_bybit_csv("BTCUSDT", "1h", 3, target)
+            manifest = json.loads(Path(result["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["provider"], "Bybit public spot REST API")
+            self.assertIn("bybit", manifest["source_documentation"])
+            self.assertEqual(
+                manifest["sha256"],
+                hashlib.sha256(target.read_bytes()).hexdigest(),
+            )
 
 
 if __name__ == "__main__":

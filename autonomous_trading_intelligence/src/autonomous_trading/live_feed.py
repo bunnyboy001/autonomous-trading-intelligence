@@ -1,4 +1,4 @@
-"""Persistent, read-only live candle collection from public Binance spot data.
+"""Persistent, read-only live candle collection from public spot data.
 
 This module stores completed OHLCV candles and feed-health events. It does not
 create trading signals or submit orders.
@@ -6,6 +6,7 @@ create trading signals or submit orders.
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from .market_data import Candle
-from .providers import BinancePublicData, MarketDataError
+from .providers import BinancePublicData, BybitPublicData, MarketDataError
 
 INTERVAL_SECONDS = {
     "1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
@@ -56,6 +57,8 @@ class FeedCycle:
     observed_at_utc: str
     healthy: bool
     message: str
+    provider: str = "unknown"
+    data_sha256: str | None = None
 
 
 class CandleStore:
@@ -75,13 +78,30 @@ class CandleStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
                 observed_at_utc TEXT NOT NULL, healthy INTEGER NOT NULL,
                 fetched INTEGER NOT NULL, inserted INTEGER NOT NULL,
-                latest_candle_utc TEXT, message TEXT NOT NULL
+                latest_candle_utc TEXT, message TEXT NOT NULL,
+                provider TEXT NOT NULL DEFAULT 'unknown',
+                data_sha256 TEXT
             )""")
+            health_columns = {
+                row[1] for row in db.execute("PRAGMA table_info(feed_health)").fetchall()
+            }
+            if "provider" not in health_columns:
+                db.execute(
+                    "ALTER TABLE feed_health ADD COLUMN provider TEXT NOT NULL DEFAULT 'unknown'"
+                )
+            if "data_sha256" not in health_columns:
+                db.execute("ALTER TABLE feed_health ADD COLUMN data_sha256 TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS runtime_state (
                 symbol TEXT NOT NULL, interval TEXT NOT NULL,
                 last_processed_timestamp TEXT NOT NULL,
                 PRIMARY KEY(symbol, interval)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS candle_sources (
+                symbol TEXT NOT NULL, interval TEXT NOT NULL, provider TEXT NOT NULL,
+                PRIMARY KEY(symbol, interval)
+            )""")
+            db.execute("""INSERT OR IGNORE INTO candle_sources(symbol, interval, provider)
+                SELECT DISTINCT symbol, interval, 'Binance public spot REST API' FROM candles""")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=15)
@@ -106,11 +126,34 @@ class CandleStore:
     def record_health(self, cycle: FeedCycle) -> None:
         with self._connect() as db:
             db.execute("""INSERT INTO feed_health
-                (symbol, observed_at_utc, healthy, fetched, inserted, latest_candle_utc, message)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""", (
+                (symbol, observed_at_utc, healthy, fetched, inserted, latest_candle_utc, message, provider, data_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                 cycle.symbol, cycle.observed_at_utc, int(cycle.healthy), cycle.fetched,
-                cycle.inserted, cycle.latest_candle_utc, cycle.message,
+                cycle.inserted, cycle.latest_candle_utc, cycle.message, cycle.provider,
+                cycle.data_sha256,
             ))
+
+    def ensure_source(self, symbol: str, interval: str, provider: str) -> None:
+        with self._connect() as db:
+            db.execute("""INSERT OR IGNORE INTO candle_sources(symbol, interval, provider)
+                VALUES (?, ?, ?)""", (symbol.upper(), interval, provider))
+            row = db.execute(
+                "SELECT provider FROM candle_sources WHERE symbol=? AND interval=?",
+                (symbol.upper(), interval),
+            ).fetchone()
+        if row is None or row[0] != provider:
+            raise MarketDataError(
+                f"Stored {symbol.upper()} {interval} candles belong to {row[0] if row else 'unknown'}, "
+                f"not {provider}; use a separate database to avoid mixing sources"
+            )
+
+    def get_source(self, symbol: str, interval: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT provider FROM candle_sources WHERE symbol=? AND interval=?",
+                (symbol.upper(), interval),
+            ).fetchone()
+        return row[0] if row else None
 
 
     def get_runtime_cursor(self, symbol: str, interval: str) -> datetime | None:
@@ -144,7 +187,7 @@ class CandleStore:
 class LiveCandleCollector:
     """Polls completed public candles and persists them; fail-closed on stale data."""
 
-    def __init__(self, store: CandleStore, provider: BinancePublicData | None = None,
+    def __init__(self, store: CandleStore, provider: BinancePublicData | BybitPublicData | None = None,
                  clock: Callable[[], datetime] | None = None,
                  maximum_lag_intervals: float = 2.5):
         if maximum_lag_intervals <= 0:
@@ -157,18 +200,40 @@ class LiveCandleCollector:
     def collect_once(self, symbols: Iterable[str], interval: str = "1m", limit: int = 3) -> tuple[FeedCycle, ...]:
         if interval not in INTERVAL_SECONDS:
             raise ValueError(f"Unsupported interval: {interval}")
+        supported_intervals = getattr(self.provider, "INTERVALS", None)
+        if supported_intervals is not None and interval not in supported_intervals:
+            raise ValueError(
+                f"{type(self.provider).__name__} does not support interval {interval}"
+            )
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         output = []
         seconds = INTERVAL_SECONDS[interval]
+        provider_name = getattr(self.provider, "provider_name", type(self.provider).__name__)
         for raw_symbol in symbols:
             symbol = raw_symbol.upper().strip()
             observed = self.clock().astimezone(timezone.utc)
+            data_sha256 = None
+            fetched_count = 0
+            observed_latest = None
             try:
                 candles = self.provider.fetch_klines(symbol, interval, limit)
+                fetched_count = len(candles)
                 if not candles:
                     raise MarketDataError("No completed candles returned")
+                observed_latest = candles[-1].timestamp.astimezone(timezone.utc).isoformat()
                 _validate_candles(candles, seconds, observed)
+                canonical_rows = [
+                    (
+                        candle.timestamp.astimezone(timezone.utc).isoformat(),
+                        candle.open, candle.high, candle.low, candle.close, candle.volume,
+                    )
+                    for candle in candles
+                ]
+                data_sha256 = hashlib.sha256(json.dumps(
+                    canonical_rows, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                self.store.ensure_source(symbol, interval, provider_name)
                 existing = self.store.load(symbol, interval, limit)
                 if existing and candles[-1].timestamp < existing[-1].timestamp:
                     raise MarketDataError("Provider returned older data than the stored latest candle")
@@ -185,10 +250,13 @@ class LiveCandleCollector:
                 inserted = self.store.upsert(symbol, interval, candles)
                 message = "ok" if healthy else f"Latest completed candle is stale or future-dated (lag={lag:.1f}s)"
                 cycle = FeedCycle(symbol, len(candles), inserted, latest.isoformat(),
-                                  observed.isoformat(), healthy, message)
+                                  observed.isoformat(), healthy, message, provider_name,
+                                  data_sha256)
             except Exception as exc:
-                cycle = FeedCycle(symbol, 0, 0, None, observed.isoformat(), False,
-                                  f"{type(exc).__name__}: {exc}")
+                cycle = FeedCycle(symbol, fetched_count, 0, observed_latest,
+                                  observed.isoformat(), False,
+                                  f"{type(exc).__name__}: {exc}", provider_name,
+                                  data_sha256)
             self.store.record_health(cycle)
             output.append(cycle)
         return tuple(output)

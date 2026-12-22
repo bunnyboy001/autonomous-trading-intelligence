@@ -20,6 +20,7 @@ from .models import TradeIdea
 from .portfolio_risk import InstrumentSpec
 from .paper_execution import PaperBroker
 from .trade_store import TradeStore
+from .reporting import build_daily_paper_report
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class RuntimeCycle:
     open_positions: int
     marked_equity: float
     drawdown_fraction: float
+    daily_report: dict
     paper_only: bool = True
 
 
@@ -252,11 +254,24 @@ class PaperMarketRuntime:
                 event, tuple(order.order_id for order in closed),
             ))
 
+        generated_at = self.collector.clock()
+        if generated_at.tzinfo is None:
+            raise ValueError("Runtime report timestamp must be timezone-aware")
+        generated_at = generated_at.astimezone(timezone.utc)
+        self.engine.refresh_utc_day(generated_at)
         snapshot = self.engine.snapshot()
+        report_date = generated_at.date().isoformat()
+        daily_report = build_daily_paper_report(
+            report_date=report_date,
+            generated_at_utc=generated_at.isoformat(),
+            snapshot=snapshot,
+            activity=self.trade_store.daily_activity(report_date),
+        )
+        self.trade_store.persist_daily_report(daily_report)
         return RuntimeCycle(
             feed=feed, symbols=tuple(results), paper_equity=snapshot.equity,
             open_positions=snapshot.open_positions, marked_equity=snapshot.marked_equity,
-            drawdown_fraction=snapshot.drawdown_fraction,
+            drawdown_fraction=snapshot.drawdown_fraction, daily_report=daily_report,
         )
 
 
@@ -301,6 +316,30 @@ def build_binance_paper_runtime(
     from .providers import BinancePublicData
     data_provider = provider or BinancePublicData()
     normalized = tuple(dict.fromkeys(s.upper().strip() for s in symbols if s.strip()))
+    specs = {
+        symbol: data_provider.fetch_instrument_spec(symbol, fee_rate, slippage_rate)
+        for symbol in normalized
+    }
+    return build_paper_runtime(
+        database_path, normalized, specs, starting_equity, interval, provider=data_provider,
+    )
+
+
+def build_bybit_paper_runtime(
+    database_path: str,
+    symbols: Iterable[str],
+    starting_equity: float = 10_000.0,
+    interval: str = "1m",
+    fee_rate: float = 0.001,
+    slippage_rate: float = 0.0005,
+    provider=None,
+) -> PaperMarketRuntime:
+    """Resolve Bybit public spot filters for simulated execution only."""
+    from .providers import BybitPublicData
+    data_provider = provider or BybitPublicData()
+    normalized = tuple(dict.fromkeys(s.upper().strip() for s in symbols if s.strip()))
+    if not normalized:
+        raise ValueError("At least one symbol is required")
     specs = {
         symbol: data_provider.fetch_instrument_spec(symbol, fee_rate, slippage_rate)
         for symbol in normalized

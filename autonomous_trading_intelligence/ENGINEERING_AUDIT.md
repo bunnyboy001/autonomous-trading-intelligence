@@ -5,7 +5,7 @@
 The repository is a paper-only research prototype. It contains Python source,
 pytest coverage, package metadata, one GitHub Actions workflow, user and
 operations documentation, and explicitly synthetic research fixtures/reports.
-The source supports Binance public spot OHLCV, two implemented strategy
+The source supports Binance and Bybit public spot OHLCV, two implemented strategy
 baselines, simulated execution, SQLite candle/trade stores, chronological
 fixed-strategy folds, and reporting utilities. There is no live order-submission
 or account-connection implementation. Research artifacts are not evidence of
@@ -38,6 +38,18 @@ whose latest candle is uncommitted and whose recent-history window is limited.
 Neither integration has been implemented or verified here. Instrument pairs
 and quote currencies must be matched explicitly: USD markets are not USDT
 markets and crypto is not a substitute for gold or indices.
+
+On 2026-12-22 at 02:49 UTC, DNS and HTTPS were tested separately for the
+independent Bybit and Gate.io public hosts. `api.bybit.com`,
+`api.gateio.ws`, and Binance `data-api.binance.vision` failed DNS; HTTPS could
+not receive a market response. `www.github.com` resolved and returned HTTP
+200. This is evidence of this execution environment's network path, not an
+exchange outage. No real market payload or forward paper trade was received.
+The read-only Bybit public adapter is implemented and mock-tested against
+[official Kline](https://bybit-exchange.github.io/docs/v5/market/kline),
+[ticker](https://bybit-exchange.github.io/docs/v5/market/tickers), and
+[instrument-filter](https://bybit-exchange.github.io/docs/v5/market/instrument)
+schemas; live connectivity remains unverified.
 
 ## Findings, severity-ranked
 
@@ -83,10 +95,14 @@ markets and crypto is not a substitute for gold or indices.
 
 ### High — feed reliability is not production-ready
 
-- The Binance adapter validates completed klines and retries transient
-  failures with bounded per-host attempts/backoff, including a capped
-  `Retry-After` delay. Its four hosts share one provider, so fallback is not
-  independent-source redundancy. Persisted per-host diagnostic evidence and
+- The Binance and independent Bybit adapters validate completed public spot
+  klines, retry transient failures with bounded per-host attempts/backoff, and
+  use documented host fallback. Bybit is selectable for historical download,
+  candle collection, and the existing paper-only runtime; its data manifest
+  and feed-health records retain provider provenance and SHA-256 checksums.
+  Per-source candle series are isolated to prevent accidental cross-provider
+  mixing. These implementations are mock-tested only because market hosts
+  still fail DNS here. Persisted per-host diagnostic evidence and automatic
   gap recovery remain incomplete.
 - The collector validates timestamps, OHLCV, continuity, stored-history gaps,
   and revisions. It fails closed rather than autonomously repairing gaps.
@@ -102,21 +118,31 @@ markets and crypto is not a substitute for gold or indices.
   keys prevent duplicate simulated orders, and a local process lock prevents
   concurrent runners. Crash, interrupted-transaction, stale-state,
   configuration-mismatch, and restart tests cover the principal paths.
+- Each paper runtime cycle now also persists a checksummed UTC-day performance
+  report with marked equity, realized/unrealized P&L, closed-trade statistics,
+  decision outcomes, and feed-health/checksum evidence. The report remains a
+  paper artifact and does not attest that a source response was live.
 - Persisted market marks are not trusted after restart. An open position remains
   stale until a fresh live ticker is received, blocking additional risk.
 - Runtime locks on another host cannot be validated and intentionally fail
   closed. A local PID lock is conservative and may need operator intervention
   in unusual PID-reuse or host-recovery cases.
-- Daily loss and drawdown guards are conservative, but no reliable midnight
-  mark is synthesized for carried positions. Risk controls do not make
-  stop-gap loss bounded or validate an instrument specification's provenance.
+- The forward paper engine's daily-loss and drawdown guards are conservative;
+  its UTC-day transition still blocks new risk for carried positions without a
+  trusted midnight baseline. The separate historical portfolio simulator now
+  carries the previous completed marked equity across midnight. Neither
+  control makes stop-gap loss bounded or validates instrument-spec provenance.
 - Portfolio correlation checks depend on caller-provided aligned return data;
   asynchronous markets and mark quality still require careful handling.
 - The `portfolio-backtest` CLI now requires distinct input files with identical,
   completed, gap-free candle timelines and records source hashes and
-  configuration. This avoids asynchronous-bar ambiguity in that CLI path, but
-  the underlying portfolio simulator still uses realized-only daily loss and
-  drawdown, assumed point values, and no funding or partial-fill model.
+  configuration. The simulator now requires synchronized timestamps, marks
+  open positions at candle opens and closes with estimated round-trip costs,
+  calculates peak/drawdown from marked equity, and enforces a latched daily-loss
+  limit against the previous completed UTC-day equity mark. Missing or
+  asynchronous marks fail closed. It still assumes point value 1 and does not
+  model correlation-aware risk, funding, borrow, partial fills, market impact,
+  or intrabar price paths.
 
 ### Medium — automation and maintenance
 
@@ -151,9 +177,9 @@ markets and crypto is not a substitute for gold or indices.
    response-schema and stale-data failures; retain per-host health evidence and
    investigate independent free sources. Do not report health until actual
    market data is validated.
-4. **Research validity:** extend the fixed-rule train/validation/test and
-   walk-forward reports with parameter sensitivity, regime analysis, robust
-   statistical controls, and realistic gap/cost assumptions. Add independent
+4. **Research validity:** extend fixed-rule train/validation/test and
+   walk-forward reports with regime analysis, stronger multiple-testing
+   controls, and instrument-specific gap/cost assumptions. Add independent
    holdout evidence only when real data is available.
 5. **Forward paper operation:** only after real feed health, process each newly
    completed candle once; persist accepted and rejected decisions, positions,

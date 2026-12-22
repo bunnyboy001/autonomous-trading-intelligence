@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import sqlite3
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -99,6 +100,13 @@ class TradeStore:
                     hostname TEXT NOT NULL,
                     pid INTEGER NOT NULL,
                     acquired_at TEXT NOT NULL
+                )
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS paper_daily_reports (
+                    report_date TEXT PRIMARY KEY,
+                    payload TEXT NOT NULL,
+                    sha256 TEXT NOT NULL
                 )
             """)
 
@@ -253,6 +261,90 @@ class TradeStore:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM paper_decisions ORDER BY candle_timestamp, symbol"
             ).fetchall()]
+
+    def daily_activity(self, report_date: str) -> dict[str, list[dict[str, Any]]]:
+        """Return persisted orders, decisions and feed evidence for a UTC date."""
+        current = date.fromisoformat(report_date)
+        if current.isoformat() != report_date:
+            raise ValueError("report_date must be an ISO UTC date")
+        start = f"{current.isoformat()}T00:00:00+00:00"
+        end = f"{(current + timedelta(days=1)).isoformat()}T00:00:00+00:00"
+        with self._connect() as db:
+            db.row_factory = sqlite3.Row
+            orders = [dict(row) for row in db.execute("""
+                SELECT order_id, symbol, strategy, status, opened_at, closed_at,
+                    gross_pnl, fees, net_pnl
+                FROM paper_orders
+                WHERE (opened_at >= ? AND opened_at < ?)
+                    OR (closed_at >= ? AND closed_at < ?)
+                ORDER BY order_id
+            """, (start, end, start, end)).fetchall()]
+            decisions = [dict(row) for row in db.execute("""
+                SELECT symbol, strategy, outcome, reason, recorded_at
+                FROM paper_decisions
+                WHERE recorded_at >= ? AND recorded_at < ?
+                ORDER BY recorded_at, symbol
+            """, (start, end)).fetchall()]
+            tables = {
+                row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            if "feed_health" in tables:
+                feeds = [dict(row) for row in db.execute("""
+                    SELECT symbol, healthy, provider, data_sha256, observed_at_utc,
+                        fetched, inserted, latest_candle_utc, message
+                    FROM feed_health
+                    WHERE observed_at_utc >= ? AND observed_at_utc < ?
+                    ORDER BY observed_at_utc, symbol
+                """, (start, end)).fetchall()]
+            else:
+                feeds = []
+        return {"orders": orders, "decisions": decisions, "feeds": feeds}
+
+    def persist_daily_report(self, report: dict[str, Any]) -> None:
+        report_date = report.get("report_date")
+        if not isinstance(report_date, str):
+            raise ValueError("Daily report must contain an ISO report_date")
+        date.fromisoformat(report_date)
+        payload = self._canonical_json(report)
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        with self._connect() as db:
+            db.execute("""
+                INSERT INTO paper_daily_reports(report_date, payload, sha256)
+                VALUES (?, ?, ?)
+                ON CONFLICT(report_date) DO UPDATE SET
+                    payload=excluded.payload, sha256=excluded.sha256
+            """, (report_date, payload, digest))
+
+    def get_daily_report(self, report_date: str) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT payload, sha256 FROM paper_daily_reports WHERE report_date=?",
+                (report_date,),
+            ).fetchone()
+        return self._decode_daily_report(row) if row else None
+
+    def get_latest_daily_report(self) -> dict[str, Any] | None:
+        with self._connect() as db:
+            row = db.execute("""
+                SELECT payload, sha256 FROM paper_daily_reports
+                ORDER BY report_date DESC LIMIT 1
+            """).fetchone()
+        return self._decode_daily_report(row) if row else None
+
+    @staticmethod
+    def _decode_daily_report(row) -> dict[str, Any]:
+        payload, digest = row
+        if hashlib.sha256(payload.encode("utf-8")).hexdigest() != digest:
+            raise RuntimeError("Persisted daily paper report checksum mismatch")
+        try:
+            result = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Persisted daily paper report is invalid JSON") from exc
+        if not isinstance(result, dict) or result.get("report_version") != 1:
+            raise RuntimeError("Unsupported or malformed persisted daily report")
+        return result
 
     def acquire_runtime_lock(self, now: str) -> None:
         hostname, pid = socket.gethostname(), os.getpid()

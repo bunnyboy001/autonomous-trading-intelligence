@@ -114,20 +114,102 @@ def build_portfolio_report(
             "net_profit": result.net_profit,
             "return_pct": result.return_pct,
             "max_realized_drawdown_pct": result.max_realized_drawdown_pct,
+            "max_marked_drawdown_pct": result.max_drawdown_pct,
+            "peak_marked_equity": result.peak_equity,
             "trade_count": result.trade_count,
             "win_rate_pct": result.win_rate_pct,
             "profit_factor": result.profit_factor,
             "rejected_entries": result.rejected_entries,
         },
+        "equity_curve": [asdict(mark) for mark in result.equity_curve],
         "trades": [asdict(trade) for trade in result.trades],
         "limitations": [
             "Simulation only; no broker or live execution connection.",
             "OHLCV-only fills use conservative stop-first handling when both levels are touched.",
             "Stop-risk sizing includes estimated fees and slippage; gaps may cause larger losses.",
-            "Drawdown is based on realized equity changes and does not include intrabar mark-to-market drawdown.",
+            "Drawdown uses marked candle-open and candle-close equity, not tick or intrabar-path data.",
             "Each instrument permits at most one open position; contract point values are assumed to be 1.",
-            "Asynchronous markets are processed on the union of timestamps; no synthetic candles are created.",
+            "All markets must have identical completed-candle timestamps; missing marks fail closed.",
             "Results are historical simulations, not predictions or guarantees.",
+        ],
+    }
+
+
+def build_daily_paper_report(
+    *,
+    report_date: str,
+    generated_at_utc: str,
+    snapshot,
+    activity: dict[str, list[dict]],
+) -> dict[str, Any]:
+    """Summarize persisted paper activity and current marked equity for one UTC day."""
+    orders = activity["orders"]
+    closed = [order for order in orders if order["closed_at"] is not None]
+    wins = [order for order in closed if order["net_pnl"] > 0]
+    losses = [order for order in closed if order["net_pnl"] < 0]
+    gross_profit = sum(order["net_pnl"] for order in wins)
+    gross_loss = -sum(order["net_pnl"] for order in losses)
+    baseline_available = (
+        snapshot.start_of_day_equity > 0
+        and not snapshot.daily_baseline_unavailable
+    )
+    outcomes: dict[str, int] = {}
+    for decision in activity["decisions"]:
+        outcomes[decision["outcome"]] = outcomes.get(decision["outcome"], 0) + 1
+    feeds = activity["feeds"]
+    providers = sorted({item["provider"] for item in feeds})
+    return {
+        "report_version": 1,
+        "run_type": "daily_forward_paper_performance",
+        "execution_mode": "paper_only",
+        "report_date": report_date,
+        "generated_at_utc": generated_at_utc,
+        "equity": {
+            "start_of_day_baseline": snapshot.start_of_day_equity,
+            "realized_pnl_today": snapshot.realized_pnl_today,
+            "unrealized_pnl": snapshot.unrealized_pnl,
+            "marked_equity": snapshot.marked_equity,
+            "daily_return_pct": (
+                (snapshot.marked_equity / snapshot.start_of_day_equity - 1) * 100
+                if baseline_available else None
+            ),
+            "baseline_available": baseline_available,
+            "peak_equity": snapshot.peak_equity,
+            "drawdown_fraction": snapshot.drawdown_fraction,
+            "daily_loss_locked": snapshot.daily_loss_limit_reached,
+            "mark_data_stale": snapshot.mark_data_stale,
+            "open_positions": snapshot.open_positions,
+            "open_risk_amount": snapshot.open_risk_amount,
+        },
+        "trading": {
+            "orders_opened_today": sum(
+                order["opened_at"].startswith(report_date + "T") for order in orders
+            ),
+            "trades_closed_today": len(closed),
+            "gross_pnl_closed_today": sum(order["gross_pnl"] for order in closed),
+            "fees_closed_today": sum(order["fees"] for order in closed),
+            "net_pnl_closed_today": sum(order["net_pnl"] for order in closed),
+            "win_rate_pct": len(wins) / len(closed) * 100 if closed else 0.0,
+            "profit_factor": gross_profit / gross_loss if gross_loss else None,
+        },
+        "decisions": {
+            "total": len(activity["decisions"]),
+            "outcomes": outcomes,
+        },
+        "feed": {
+            "cycles": len(feeds),
+            "healthy_cycles": sum(bool(item["healthy"]) for item in feeds),
+            "unhealthy_cycles": sum(not bool(item["healthy"]) for item in feeds),
+            "providers": providers,
+            "checksummed_responses": sum(bool(item["data_sha256"]) for item in feeds),
+            "latest_observation_utc": max(
+                (item["observed_at_utc"] for item in feeds), default=None
+            ),
+        },
+        "limitations": [
+            "Paper simulation only; this report does not evidence live connectivity or profitable performance.",
+            "Daily return is omitted when the carried-position baseline is uncertain.",
+            "Closed-trade statistics exclude unrealized P&L, which is reported separately in marked equity.",
         ],
     }
 

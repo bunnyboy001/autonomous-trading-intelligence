@@ -14,6 +14,20 @@ seconds:
 
 It uses public `/api/v3/klines`, `/api/v3/ticker/price`, and `/api/v3/exchangeInfo` endpoints only. No API key, account endpoint, wallet endpoint, order endpoint, or withdrawal endpoint is used. Binance documents these public market-data URLs and their unauthenticated availability in its market-data-only documentation.
 
+The independent Bybit adapter uses only public V5 spot endpoints:
+`/v5/market/kline`, `/v5/market/tickers`, and
+`/v5/market/instruments-info`. Its documented mainnet fallback hosts are
+`api.bybit.com` and `api.bytick.com`. It supports BTCUSDT, ETHUSDT, and SOLUSDT
+when each symbol is listed as trading. Kline rows are reverse ordered by the
+provider; the adapter sorts them chronologically and excludes the forming
+candle. The official references are
+[Get Kline](https://bybit-exchange.github.io/docs/v5/market/kline),
+[Get Tickers](https://bybit-exchange.github.io/docs/v5/market/tickers),
+[Get Instruments Info](https://bybit-exchange.github.io/docs/v5/market/instrument),
+and [API integration guidance](https://bybit-exchange.github.io/docs/v5/guide).
+Historical manifests and feed-health rows identify which provider supplied
+the data. USD and USDT market candles are not interchangeable.
+
 Historical downloads use backward pagination from the newest closed candle.
 They reject short responses rather than silently accepting less than the
 requested coverage. CSV validation checks UTC interval alignment, ordering,
@@ -69,18 +83,50 @@ python -m autonomous_trading.cli portfolio-backtest \
 
 Inputs must be complete, gap-free, interval-aligned and have identical candle
 timestamps. The JSON report records CSV checksums, assumptions, risk limits,
-and trades. The caller must verify that all markets share a quote currency and
-correct point values. Portfolio daily loss and drawdown use realized equity;
-the simulator does not model funding, partial fills, market impact or
-mark-to-market portfolio drawdown. It is not a live or forward test.
+the marked-equity curve, and trades. The caller must verify that all markets
+share a quote currency and correct point values. Equity is marked at candle
+opens and closes with estimated round-trip fees and exit slippage; daily-loss
+limits use the marked equity and preserve the prior completed mark as the UTC
+midnight baseline. Missing or asynchronous marks fail closed. OHLC candles do
+not reveal the intrabar price path, and the simulator does not model funding,
+partial fills, market impact or correlation-aware exposure. It is not a live
+or forward test.
+
+The independent Bybit public adapter is available with:
+
+```bash
+python -m autonomous_trading.cli download \
+  --provider bybit --symbol BTCUSDT --interval 1h --candles 5000 \
+  --output data/raw/bybit_BTCUSDT_1h.csv
+python -m autonomous_trading.cli collect \
+  --provider bybit --symbols BTCUSDT ETHUSDT SOLUSDT \
+  --interval 1m --db data/bybit_market.sqlite
+python -m autonomous_trading.cli paper-run \
+  --provider bybit --symbols BTCUSDT ETHUSDT SOLUSDT \
+  --interval 1m --db data/bybit_forward_paper.sqlite
+```
+
+Bybit provides public spot data without an API key; source names and canonical
+candle-response SHA-256 checksums are recorded in feed-health rows, while
+download manifests include the CSV checksum. The code and
+mock-based tests do not establish that the current execution environment can
+reach Bybit. Do not treat a run as live forward testing unless its feed-health
+records show healthy cycles with actual validated completed candles.
 
 ## Continuous forward paper testing
 
 ```bash
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
+python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
 ```
 
-- Exchange quantity step, minimum/maximum quantity and price tick are read from public `exchangeInfo` filters at startup.
+- Each runtime cycle persists a checksummed UTC-day report containing marked
+  equity, realized/unrealized P&L, drawdown, risk locks, closed-trade
+  statistics, decision outcomes, and feed-health/checksum evidence.
+- `paper-report --date YYYY-MM-DD` retrieves a specific saved day; without
+  `--date`, it returns the latest report. Reports are generated from persisted
+  paper state and explicitly do not establish live connectivity or profitability.
+- Exchange quantity step, minimum/maximum quantity and price tick are read from the selected provider's public instrument-info endpoint at startup.
 - Fee (0.10% per side) and slippage (0.05% per side) are explicit conservative assumptions, not a quote of the user's account fee tier.
 - Spot mode is long-only; short candidates are skipped because spot inventory does not create a short-selling facility.
 - Signals use the latest completed candle. Paper entry uses a subsequent ticker-price snapshot, not the historical candle open.
@@ -98,8 +144,12 @@ python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --i
 
 ## Important market limitations
 
-This connector covers Binance spot crypto only. It does not provide XAUUSD/physical gold, S&P 500 index CFD/futures, options GEX, broker-specific spreads, or full institutional order-flow. Those require separate providers and verified contract specifications. Binance spot trade/order-book feeds are not substitutes for gold or index-market feeds.
+These connectors cover Binance and Bybit spot crypto only. They do not provide
+XAUUSD/physical gold, S&P 500 index CFD/futures, options GEX, broker-specific
+spreads, or full institutional order-flow. Those require separate providers
+and verified contract specifications. Spot crypto is not a substitute for
+gold or index-market feeds.
 
 ## Evidence standard
 
-A live feed is considered connected only when a real collection cycle reports healthy data and recent timestamps. A forward test is considered started only after the paper-run process is running on an internet-connected machine and storing subsequent cycles. The latest diagnostic could not resolve DNS for any configured Binance host, and HTTPS requests returned HTTP 000 before connecting. This diagnoses the current environment's resolver/network path, not Binance availability. Mocked tests and synthetic backtests are not live-data verification.
+A live feed is considered connected only when a real collection cycle reports healthy data and recent timestamps. A forward test is considered started only after the paper-run process is running on an internet-connected machine and storing subsequent cycles. On 2026-12-22 at 02:49 UTC, DNS failed for `api.bybit.com`, `api.gateio.ws`, and Binance's `data-api.binance.vision`; Bybit, Gate.io and Binance HTTPS requests therefore failed before a market response. `www.github.com` resolved and returned HTTP 200 in the same probe. This diagnoses the current environment's resolver/network path, not an exchange outage. No actual market payload, live candle, or forward paper trade was verified. Mocked tests and synthetic backtests are not live-data verification.

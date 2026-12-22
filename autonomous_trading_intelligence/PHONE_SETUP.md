@@ -12,6 +12,6 @@
 
 - Google Colab sessions are temporary and can disconnect; this is not 24/7 forward testing.
 - The iPhone can control the notebook, but computation runs on Colab's temporary cloud runtime.
-- The included market adapter uses Binance public spot data. It does not provide gold, index, options GEX, institutional order flow or full depth heatmap data.
+- The included notebook uses Binance public spot data by default; the CLI also supports a read-only Bybit public spot adapter. Neither provides gold, index, options GEX, institutional order flow or full depth heatmap data.
 - Paper execution is simulated. No real orders or withdrawals occur.
 - Never upload exchange secrets or wallet private keys to this notebook. It does not need them.

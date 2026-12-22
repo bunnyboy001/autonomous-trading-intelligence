@@ -9,7 +9,9 @@ from autonomous_trading.paper_execution import PaperBroker
 from autonomous_trading.trade_store import TradeStore
 from autonomous_trading.engine import PaperTradingEngine
 from autonomous_trading.portfolio_risk import InstrumentSpec
-from autonomous_trading.paper_runtime import PaperMarketRuntime, build_paper_runtime
+from autonomous_trading.paper_runtime import (
+    PaperMarketRuntime, build_bybit_paper_runtime, build_paper_runtime,
+)
 
 
 class FakeProvider:
@@ -57,6 +59,39 @@ class PaperRuntimeTests(unittest.TestCase):
         self.assertEqual(cycle.paper_equity, 10_000.0)
         self.assertEqual(len(cycle.feed), 1)
         self.assertTrue(cycle.feed[0].healthy)
+
+    def test_runtime_persists_checksummed_daily_paper_report(self):
+        runtime = self.make_runtime()
+        cycle = runtime.run_once()
+        report_date = self.now.date().isoformat()
+        self.assertEqual(cycle.daily_report["execution_mode"], "paper_only")
+        self.assertEqual(cycle.daily_report["feed"]["cycles"], 1)
+        self.assertEqual(cycle.daily_report["feed"]["checksummed_responses"], 1)
+        self.assertEqual(
+            runtime.trade_store.get_daily_report(report_date), cycle.daily_report
+        )
+        self.assertEqual(
+            runtime.trade_store.get_latest_daily_report(), cycle.daily_report
+        )
+        with runtime.trade_store._connect() as db:
+            db.execute(
+                "UPDATE paper_daily_reports SET payload='{}' WHERE report_date=?",
+                (report_date,),
+            )
+        with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+            runtime.trade_store.get_daily_report(report_date)
+
+    def test_bybit_builder_wires_public_provider_to_paper_runtime(self):
+        from unittest.mock import patch
+        from autonomous_trading.providers import BybitPublicData
+
+        with patch.object(BybitPublicData, "fetch_instrument_spec", return_value=self.spec):
+            runtime = build_bybit_paper_runtime(
+                str(self.db), ["BTCUSDT"], interval="1m"
+            )
+        self.addCleanup(runtime.close)
+        self.assertIsInstance(runtime.collector.provider, BybitPublicData)
+        self.assertEqual(runtime.engine.instrument_specs["BTCUSDT"], self.spec)
 
     def test_duplicate_completed_candle_is_not_processed_twice(self):
         runtime = self.make_runtime()

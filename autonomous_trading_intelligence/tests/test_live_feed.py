@@ -5,6 +5,7 @@ from pathlib import Path
 
 from autonomous_trading.live_feed import CandleStore, LiveCandleCollector
 from autonomous_trading.market_data import Candle
+from autonomous_trading.providers import BinancePublicData
 
 
 class FakeProvider:
@@ -35,6 +36,51 @@ class LiveFeedTests(unittest.TestCase):
         self.assertEqual(second[0].inserted, 0)
         self.assertEqual(len(store.load("BTCUSDT", "1m")), 3)
         self.assertTrue(first[0].healthy)
+
+    def test_feed_health_persists_provider_provenance(self):
+        store = CandleStore(self.db)
+        provider = FakeProvider(self.candles)
+        provider.provider_name = "Bybit public spot REST API"
+        cycle = LiveCandleCollector(
+            store, provider, clock=lambda: self.now
+        ).collect_once(["BTCUSDT"], "1m")[0]
+        self.assertEqual(cycle.provider, "Bybit public spot REST API")
+        self.assertEqual(len(cycle.data_sha256), 64)
+        with store._connect() as db:
+            row = db.execute(
+                "SELECT provider, data_sha256 FROM feed_health"
+            ).fetchone()
+        self.assertEqual(row, ("Bybit public spot REST API", cycle.data_sha256))
+
+    def test_collector_refuses_to_mix_provider_history(self):
+        store = CandleStore(self.db)
+        first_provider = FakeProvider(self.candles)
+        first_provider.provider_name = "Provider A"
+        first = LiveCandleCollector(
+            store, first_provider, clock=lambda: self.now
+        ).collect_once(["BTCUSDT"], "1m")[0]
+        self.assertTrue(first.healthy)
+        second_provider = FakeProvider(self.candles)
+        second_provider.provider_name = "Provider B"
+        second = LiveCandleCollector(
+            store, second_provider, clock=lambda: self.now
+        ).collect_once(["BTCUSDT"], "1m")[0]
+        self.assertFalse(second.healthy)
+        self.assertIn("use a separate database", second.message)
+        self.assertEqual(store.get_source("BTCUSDT", "1m"), "Provider A")
+        self.assertEqual(len(store.load("BTCUSDT", "1m")), 3)
+
+    def test_existing_unattributed_candles_migrate_to_legacy_binance_source(self):
+        store = CandleStore(self.db)
+        store.upsert("BTCUSDT", "1m", self.candles)
+        migrated = CandleStore(self.db)
+        self.assertEqual(
+            migrated.get_source("BTCUSDT", "1m"),
+            BinancePublicData.provider_name,
+        )
+        migrated.ensure_source(
+            "BTCUSDT", "1m", BinancePublicData.provider_name
+        )
 
     def test_stale_data_is_marked_unhealthy(self):
         old = [Candle(self.now - timedelta(minutes=20), 100, 102, 99, 101, 10)]

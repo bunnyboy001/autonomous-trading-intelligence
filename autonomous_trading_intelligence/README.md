@@ -1,13 +1,13 @@
 # Autonomous Trading Intelligence
 
-A zero-cost-first, paper-only research project. It includes public Binance spot
-market-data collection, OHLCV validation, two rule-based research strategies,
+A zero-cost-first, paper-only research project. It includes public Binance and
+Bybit spot market-data collection, OHLCV validation, two rule-based research strategies,
 historical simulation, chronological validation, and restartable simulated
 paper execution. It does **not** connect to a trading account, submit live
 orders, or claim profitability.
 
 ## Current scope
-- Public, unauthenticated Binance spot market data for crypto only.
+- Public, unauthenticated Binance and Bybit spot market data for crypto only.
 - Validated candle storage, historical CSV ingestion, and checksum manifests.
 - Trend-breakout and mean-reversion research rules with causal OHLCV features.
 - Cost-aware paper backtests, walk-forward folds, and fixed-rule chronological
@@ -118,6 +118,8 @@ It checks realized/marked daily loss, maximum open positions, and aggregate
 open stop-risk before opening a simulated position. Checksummed snapshots,
 order-ledger reconciliation, persisted decisions/cursors, and a local
 single-runner lock support fail-closed restart recovery.
+Each runtime cycle also persists a checksummed daily paper report with equity,
+closed-trade, decision, and feed-health metrics.
 
 Limitations: daily accounting uses UTC calendar days and blocks new risk after
 a carried position crosses midnight without a trustworthy baseline. Portfolio
@@ -125,12 +127,21 @@ risk depends on explicit instrument specifications. There is no live execution
 path. Restarted open positions remain stale until fresh ticker data arrives.
 
 
-## Milestone 7: public crypto market-data adapter
+## Milestone 7: public crypto market-data adapters
 
 - `providers.py` implements a read-only Binance public spot kline adapter.
   It uses only public market-data endpoints and requires no API key; transient
   failures get bounded retries and endpoint fallback.
+- `BybitPublicData` independently implements public spot klines, last-price
+  tickers, and instrument filters using Bybit's documented V5 endpoints. It
+  paginates history, sorts reverse-ordered API rows chronologically, excludes
+  the still-forming candle, and uses bounded retries and documented host
+  fallback. It has no authenticated or order endpoint.
 - `data_pipeline.py` downloads historical candles into validated OHLCV CSV.
+- Both downloaders write provider provenance, source documentation, UTC candle
+  boundaries, quality counts, file size, and a SHA-256 checksum to a manifest.
+- `collect` and `paper-run` accept `--provider binance|bybit`. Paper fills
+  remain simulated only and require public instrument filters at startup.
 - No account, trading, wallet, or private endpoints are implemented.
 
 Example (requires internet access in the Python runtime):
@@ -146,11 +157,13 @@ report = download_binance_csv(
 print(report)
 ```
 
-The current public adapter covers Binance spot crypto only. It does not supply
-gold, equity-index, order-book depth, options GEX, or institutional order-flow
-data. Those markets need separate verified providers and instrument metadata.
-The adapter code is unit-tested with mocked responses; this environment has
-not performed a live network download.
+The adapters cover Binance and Bybit public spot crypto only. They do not
+supply gold, equity-index, order-book depth, options GEX, or institutional
+order-flow data. Those markets need separate verified providers and instrument
+metadata. Both adapters are unit-tested with mocked responses; the current
+execution environment has not received or validated a real market response,
+so live connectivity and forward paper trading remain unverified. Do not mix
+USD and USDT quote markets as if they were identical.
 
 
 ## Milestone 8: command-line backtesting and reproducible reports
@@ -223,7 +236,7 @@ the test invalidates its independence.
 `portfolio_backtest.py` evaluates multiple instruments with one shared equity
 pool. It ranks simultaneous candidates by signal score, allows at most one
 open position per instrument, and enforces shared maximum-position,
-aggregate-open-risk and realized daily-loss limits. It supports multiple
+aggregate-open-risk and marked-equity daily-loss limits. It supports multiple
 strategy candidates and records which strategy generated each trade.
 
 Example:
@@ -244,14 +257,18 @@ result = run_portfolio_backtest(
 print(result)
 ```
 
-This is a research baseline, not a production portfolio simulator. Drawdown
-currently measures realized equity changes only, not mark-to-market equity
-during open positions. The engine assumes point value 1, does not model
+Marked equity is sampled at synchronized candle opens and closes, includes
+estimated round-trip fees and exit slippage for open positions, and supplies
+the reported peak and maximum drawdown. UTC daily-loss baselines carry the
+prior completed portfolio mark across midnight; a loss breach blocks additional
+entries through that day. This remains a research baseline, not a production
+portfolio simulator: it assumes point value 1 and does not model
 correlation-aware risk, funding, borrow, exchange-specific quantity steps,
-partial fills or market impact. It uses the available timestamps and does not
-invent missing bars. Do not interpret results as validated profitability.
-The `portfolio-backtest` CLI adds a stricter synchronized-input path and
-records input hashes and configuration; see `FORWARD_TESTING.md`.
+partial fills or market impact. All markets must have identical timestamp
+sequences; missing or asynchronous marks are rejected. OHLC candles cannot
+reconstruct the intrabar price path. Do not interpret results as validated
+profitability. The `portfolio-backtest` CLI also records input hashes and
+configuration; see `FORWARD_TESTING.md`.
 
 
 ## Milestone 10: out-of-sample strategy validation
@@ -323,7 +340,7 @@ one_minute = ingest_csv("data/raw/BTCUSDT_1m.csv", 60).candles
 five_minute = resample_ohlcv(one_minute, "1m", "5m")
 ```
 
-Provider coverage is still Binance public spot crypto only. Gold, index CFDs,
+Provider coverage is Binance and Bybit public spot crypto only. Gold, index CFDs,
 futures, broker-specific contract sizes, order book, options GEX and
 institutional order flow are not implemented. Do not assume a crypto spot
 volume series is equivalent to centralized FX, gold or index volume.
@@ -478,12 +495,14 @@ Targets retain conservative limit-price fills when the market opens beyond a tar
 
 ## Milestone 21: persistent live public-market feed
 
-`live_feed.py` adds a read-only collector for completed Binance spot candles. It
-polls the public market-data-only REST endpoint, stores candles idempotently in
-SQLite, and records a health event for every symbol/cycle. A feed is marked
-unhealthy when the latest completed candle is stale, future-dated, missing, or
-the provider request fails. Unhealthy feed data must not be used to authorize a
-new paper trade.
+`live_feed.py` adds a read-only collector for completed Binance or Bybit spot
+candles. It polls public REST endpoints, stores candles idempotently in SQLite,
+and records provider provenance and a canonical candle-response SHA-256 with
+each health event. A
+feed is marked unhealthy when the latest completed candle is stale,
+future-dated, missing, or the provider request fails. Unhealthy feed data must
+not be used to authorize a new paper trade. Binance remains the default;
+select Bybit with `--provider bybit`.
 
 Run one collection cycle (default symbols BTCUSDT, ETHUSDT, SOLUSDT):
 
@@ -500,11 +519,11 @@ python -m autonomous_trading.cli collect --symbols BTCUSDT ETHUSDT SOLUSDT --int
 The default SQLite database is `data/live_market.sqlite`. This collector only
 collects public spot OHLCV candles; it does not trade, and it does not provide
 Gold/XAUUSD, equity-index, futures funding, options GEX, or institutional order
-flow. The Binance public market-data-only service documents unauthenticated
-REST endpoints and WebSocket streams; the current implementation uses REST
-polling. See the official API references:
+flow. The Binance and Bybit public services document unauthenticated market-data
+REST endpoints; the current implementation uses REST polling. See the official API references:
 - https://developers.binance.me/en/docs/products/spot/faqs/market_data_only
 - https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md
+- https://bybit-exchange.github.io/docs/v5/market/kline
 
 A live feed connection has **not** been verified from this build environment;
 its network access is unavailable. The collector is implemented and tested
@@ -595,7 +614,9 @@ Run the current test suite with `python -m pytest -q`. Historical milestone test
 
 See [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for known safety and research limitations and the prioritized implementation plan. Existing backtest results are not evidence of a validated edge.
 
-See `FORWARD_TESTING.md` for the public Binance endpoint strategy, backward-paginated historical downloader, backtest/walk-forward commands, and continuous paper-only forward runner.
+See `FORWARD_TESTING.md` for public Binance/Bybit endpoint details,
+backward-paginated historical downloaders, backtest/walk-forward commands, and
+the continuous paper-only forward runner.
 
 Quick start on an internet-connected computer after `python -m pip install -e .`:
 
@@ -604,9 +625,18 @@ python -m autonomous_trading.cli download --symbol BTCUSDT --interval 1h --candl
 python -m autonomous_trading.cli backtest --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_trend.json --trades reports/BTCUSDT_trades.csv
 python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategies trend_breakout mean_reversion --folds 5 --report reports/BTCUSDT_walk_forward.json
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
+python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
 ```
 
-The continuous runner uses public read-only Binance spot endpoints, resolves current tick/lot filters, applies explicit fee/slippage assumptions, runs long-only paper execution, and persists candles/feed health/cursors/trade records. It restores paper positions and risk state from a checksummed snapshot reconciled with the order ledger, but blocks new risk until open-position marks are refreshed. Concurrent local runners are rejected. Live orders remain impossible through this codebase. Passing software tests does not establish live connectivity or strategy performance.
+The continuous runner defaults to Binance and also supports public read-only
+Bybit spot endpoints. It resolves current tick/lot filters, applies explicit
+fee/slippage assumptions, runs long-only paper execution, and persists
+candles/feed health/cursors/trade records with provider provenance. It restores
+paper positions and risk state from a checksummed snapshot reconciled with the
+order ledger, but blocks new risk until open-position marks are refreshed.
+Concurrent local runners are rejected. Live orders remain impossible through
+this codebase. Passing software tests does not establish live connectivity or
+strategy performance.
 
 The paper engine latches its daily-loss gate on realized or marked losses. If a
 position spans a UTC day change, new entries are blocked for that day because

@@ -27,6 +27,7 @@ class BinancePublicData:
     # Binance documents both hosts for public market-data requests.
     BASE_URLS = ("https://data-api.binance.vision", "https://api.binance.com",
                  "https://api1.binance.com", "https://api2.binance.com")
+    provider_name = "Binance public spot REST API"
     INTERVALS = {
         "1m", "3m", "5m", "15m", "30m",
         "1h", "2h", "4h", "6h", "8h", "12h",
@@ -252,4 +253,211 @@ class BinancePublicData:
             if len(older) < remaining:
                 break
         return tuple(collected[-total_candles:])
+
+
+class BybitPublicData:
+    """Fetch read-only public Bybit spot candles, ticker and market filters."""
+
+    BASE_URLS = ("https://api.bybit.com", "https://api.bytick.com")
+    INTERVALS = {
+        "1m": ("1", 60), "3m": ("3", 180), "5m": ("5", 300),
+        "15m": ("15", 900), "30m": ("30", 1800), "1h": ("60", 3600),
+        "2h": ("120", 7200), "4h": ("240", 14400), "6h": ("360", 21600),
+        "12h": ("720", 43200), "1d": ("D", 86400), "1w": ("W", 604800),
+    }
+    provider_name = "Bybit public spot REST API"
+
+    def __init__(
+        self,
+        timeout_seconds: float = 10.0,
+        max_attempts_per_host: int = 2,
+        retry_backoff_seconds: float = 0.25,
+        max_retry_delay_seconds: float = 2.0,
+    ):
+        values = (timeout_seconds, retry_backoff_seconds, max_retry_delay_seconds)
+        if (not all(isfinite(value) for value in values) or timeout_seconds <= 0
+                or retry_backoff_seconds < 0 or max_retry_delay_seconds < 0
+                or not isinstance(max_attempts_per_host, int) or max_attempts_per_host < 1):
+            raise ValueError("Invalid HTTP retry configuration")
+        self.timeout_seconds = timeout_seconds
+        self.max_attempts_per_host = max_attempts_per_host
+        self.retry_backoff_seconds = retry_backoff_seconds
+        self.max_retry_delay_seconds = max_retry_delay_seconds
+
+    def _request_payload(self, endpoint: str, params: dict):
+        failures = []
+        for base_url in self.BASE_URLS:
+            request = Request(
+                base_url + endpoint + ("?" + urlencode(params) if params else ""),
+                headers={"User-Agent": "AutonomousTradingIntelligence/0.4"},
+            )
+            for attempt in range(self.max_attempts_per_host):
+                try:
+                    with urlopen(request, timeout=self.timeout_seconds) as response:
+                        payload = json.loads(response.read().decode("utf-8"))
+                    if not isinstance(payload, dict) or payload.get("retCode") != 0:
+                        raise MarketDataError(
+                            f"Bybit public API returned an unsuccessful response: "
+                            f"{payload.get('retCode') if isinstance(payload, dict) else 'invalid payload'}"
+                        )
+                    return payload
+                except HTTPError as exc:
+                    failures.append(f"{base_url}: HTTP {exc.code}: {exc.reason}")
+                    if exc.code < 500 and exc.code not in {408, 425, 429}:
+                        break
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                except (URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+                    failures.append(f"{base_url}: {exc}")
+                    retry_after = None
+                except MarketDataError:
+                    raise
+                if attempt + 1 < self.max_attempts_per_host:
+                    try:
+                        delay = float(retry_after) if retry_after is not None else (
+                            self.retry_backoff_seconds * (2 ** attempt)
+                        )
+                    except ValueError:
+                        delay = self.retry_backoff_seconds * (2 ** attempt)
+                    time.sleep(min(max(delay, 0.0), self.max_retry_delay_seconds))
+        raise MarketDataError("All public Bybit market-data hosts failed: " + " | ".join(failures))
+
+    @staticmethod
+    def _symbol(symbol: str) -> str:
+        if not symbol or not symbol.isalnum():
+            raise ValueError("Use a valid Bybit spot symbol such as BTCUSDT")
+        return symbol.upper()
+
+    @staticmethod
+    def _to_candle(row: list) -> Candle:
+        if not isinstance(row, list) or len(row) < 6:
+            raise MarketDataError("Malformed Bybit kline row")
+        try:
+            candle = Candle(
+                datetime.fromtimestamp(int(row[0]) / 1000, tz=timezone.utc),
+                float(row[1]), float(row[2]), float(row[3]),
+                float(row[4]), float(row[5]),
+            )
+        except (ValueError, TypeError, OverflowError, OSError) as exc:
+            raise MarketDataError("Invalid Bybit kline values") from exc
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        if (not all(isfinite(value) for value in values) or min(values[:4]) <= 0
+                or candle.volume < 0
+                or candle.high < max(candle.open, candle.close, candle.low)
+                or candle.low > min(candle.open, candle.close, candle.high)):
+            raise MarketDataError("Invalid Bybit OHLCV values")
+        return candle
+
+    def fetch_klines(
+        self,
+        symbol: str,
+        interval: str = "1h",
+        limit: int = 500,
+        start_time_ms: int | None = None,
+        end_time_ms: int | None = None,
+    ) -> tuple[Candle, ...]:
+        if interval not in self.INTERVALS:
+            raise ValueError(f"Unsupported Bybit interval: {interval}")
+        if not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        params = {
+            "category": "spot",
+            "symbol": self._symbol(symbol),
+            "interval": self.INTERVALS[interval][0],
+            "limit": limit,
+        }
+        if start_time_ms is not None:
+            params["start"] = int(start_time_ms)
+        if end_time_ms is not None:
+            params["end"] = int(end_time_ms)
+        payload = self._request_payload("/v5/market/kline", params)
+        try:
+            rows = payload["result"]["list"]
+        except (KeyError, TypeError) as exc:
+            raise MarketDataError("Unexpected Bybit kline response shape") from exc
+        if not isinstance(rows, list):
+            raise MarketDataError("Bybit kline list must be an array")
+        interval_ms = self.INTERVALS[interval][1] * 1000
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        candles = []
+        for row in rows:
+            candle = self._to_candle(row)
+            open_ms = int(candle.timestamp.timestamp() * 1000)
+            if open_ms + interval_ms <= now_ms:
+                candles.append(candle)
+        candles.sort(key=lambda candle: candle.timestamp)
+        timestamps = [candle.timestamp for candle in candles]
+        if len(set(timestamps)) != len(timestamps):
+            raise MarketDataError("Bybit returned duplicate candles")
+        return tuple(candles)
+
+    def fetch_history(
+        self,
+        symbol: str,
+        interval: str = "1h",
+        total_candles: int = 2000,
+    ) -> tuple[Candle, ...]:
+        if not 1 <= total_candles <= 10_000:
+            raise ValueError("total_candles must be between 1 and 10000")
+        collected = list(self.fetch_klines(symbol, interval, min(1000, total_candles + 1)))
+        while collected and len(collected) < total_candles:
+            remaining = min(1000, total_candles - len(collected))
+            oldest_ms = int(collected[0].timestamp.timestamp() * 1000)
+            older = self.fetch_klines(
+                symbol, interval, remaining, end_time_ms=oldest_ms - 1
+            )
+            older = [candle for candle in older if candle.timestamp < collected[0].timestamp]
+            if not older:
+                break
+            collected = older + collected
+            if len(older) < remaining:
+                break
+        return tuple(collected[-total_candles:])
+
+    def fetch_last_price(self, symbol: str) -> float:
+        payload = self._request_payload(
+            "/v5/market/tickers", {"category": "spot", "symbol": self._symbol(symbol)}
+        )
+        try:
+            rows = payload["result"]["list"]
+            row = next(item for item in rows if item["symbol"] == symbol.upper())
+            price = float(row["lastPrice"])
+        except (KeyError, StopIteration, TypeError, ValueError) as exc:
+            raise MarketDataError("Malformed Bybit spot ticker response") from exc
+        if not isfinite(price) or price <= 0:
+            raise MarketDataError("Bybit ticker price must be positive and finite")
+        return price
+
+    def fetch_instrument_spec(
+        self, symbol: str, fee_rate: float = 0.001, slippage_rate: float = 0.0005
+    ):
+        from .portfolio_risk import InstrumentSpec
+        normalized = self._symbol(symbol)
+        payload = self._request_payload(
+            "/v5/market/instruments-info",
+            {"category": "spot", "symbol": normalized},
+        )
+        try:
+            row = next(
+                item for item in payload["result"]["list"]
+                if item["symbol"] == normalized
+            )
+            if row.get("status") != "Trading":
+                raise MarketDataError(f"{normalized} is not currently trading")
+            spec = InstrumentSpec(
+                symbol=normalized,
+                point_value=1.0,
+                tick_size=float(row["priceFilter"]["tickSize"]),
+                quantity_step=float(row["lotSizeFilter"]["qtyStep"]),
+                minimum_quantity=float(row["lotSizeFilter"]["minOrderQty"]),
+                maximum_quantity=float(row["lotSizeFilter"]["maxOrderQty"]),
+                fee_rate=fee_rate,
+                slippage_rate=slippage_rate,
+            )
+        except (KeyError, StopIteration, TypeError, ValueError) as exc:
+            if isinstance(exc, MarketDataError):
+                raise
+            raise MarketDataError(
+                f"Unable to resolve Bybit spot instrument filters for {normalized}"
+            ) from exc
+        return spec
 

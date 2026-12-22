@@ -140,6 +140,106 @@ class PortfolioBacktestTests(unittest.TestCase):
         self.assertGreater(result.rejected_entries, 0)
         self.assertLessEqual(result.trades[0].initial_risk, 25.0 + 1e-8)
 
+    def test_marked_equity_captures_open_position_drawdown(self):
+        rows = candles()
+        rows[2] = Candle(rows[2].timestamp, 100.02, 101.0, 96.5, 97.0, 100)
+        first_timestamp = rows[0].timestamp
+
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp == first_timestamp else None
+
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest(
+                {"BTC": rows}, ("trend_breakout",),
+                PortfolioConfig(backtest=BacktestConfig(fee_rate=0, slippage_rate=0)),
+            )
+        mark = next(
+            item for item in result.equity_curve
+            if item.timestamp == rows[2].timestamp.isoformat() and item.phase == "close"
+        )
+        self.assertLess(mark.unrealized_pnl, 0)
+        self.assertAlmostEqual(mark.marked_equity, mark.realized_equity + mark.unrealized_pnl)
+        self.assertGreater(result.max_drawdown_pct, result.max_realized_drawdown_pct)
+        self.assertGreaterEqual(result.peak_equity, result.initial_equity)
+
+    def test_marked_daily_loss_latches_and_rejects_later_entry(self):
+        rows = candles()
+        rows[2] = Candle(rows[2].timestamp, 100.02, 101.0, 96.5, 97.0, 100)
+        rows[3] = Candle(rows[3].timestamp, 90.0, 91.0, 89.0, 90.0, 100)
+        signal_timestamps = {rows[0].timestamp, rows[2].timestamp}
+
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp in signal_timestamps else None
+
+        config = PortfolioConfig(
+            backtest=BacktestConfig(fee_rate=0, slippage_rate=0),
+            max_daily_loss_fraction=0.001,
+        )
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest({"BTC": rows}, ("trend_breakout",), config)
+        losing_mark = next(
+            item for item in result.equity_curve
+            if item.timestamp == rows[2].timestamp.isoformat() and item.phase == "close"
+        )
+        self.assertTrue(losing_mark.daily_loss_locked)
+        self.assertGreater(result.rejected_entries, 0)
+
+    def test_correlated_bar_losses_reduce_shared_marked_equity(self):
+        markets = {"BTC": candles(), "ETH": candles()}
+        for rows in markets.values():
+            rows[2] = Candle(rows[2].timestamp, 100.02, 101.0, 96.5, 97.0, 100)
+        first_timestamp = next(iter(markets.values()))[0].timestamp
+
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp == first_timestamp else None
+
+        config = PortfolioConfig(
+            backtest=BacktestConfig(fee_rate=0, slippage_rate=0),
+            max_open_risk_fraction=0.01,
+            max_daily_loss_fraction=0.002,
+        )
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest(markets, ("trend_breakout",), config)
+        mark = next(
+            item for item in result.equity_curve
+            if item.timestamp == markets["BTC"][2].timestamp.isoformat()
+            and item.phase == "close"
+        )
+        self.assertLess(mark.unrealized_pnl, -25)
+        self.assertTrue(mark.daily_loss_locked)
+
+    def test_overnight_mark_becomes_next_utc_day_baseline(self):
+        rows = candles()
+        rows[24] = Candle(rows[24].timestamp, 97.0, 98.0, 96.0, 97.0, 100)
+        first_timestamp = rows[0].timestamp
+
+        def signal(_, row):
+            return fixed_signal() if row.candle.timestamp == first_timestamp else None
+
+        config = PortfolioConfig(
+            backtest=BacktestConfig(fee_rate=0, slippage_rate=0),
+            max_daily_loss_fraction=0.001,
+        )
+        with patch("autonomous_trading.portfolio_backtest._signal", side_effect=signal):
+            result = run_portfolio_backtest({"BTC": rows}, ("trend_breakout",), config)
+        previous_close = next(
+            item for item in result.equity_curve
+            if item.timestamp == rows[23].timestamp.isoformat() and item.phase == "close"
+        )
+        midnight_open = next(
+            item for item in result.equity_curve
+            if item.timestamp == rows[24].timestamp.isoformat() and item.phase == "open"
+        )
+        self.assertAlmostEqual(midnight_open.daily_baseline_equity, previous_close.marked_equity)
+        self.assertTrue(midnight_open.daily_loss_locked)
+
+    def test_missing_market_timestamps_fail_closed(self):
+        with self.assertRaisesRegex(ValueError, "missing or unsynchronized"):
+            run_portfolio_backtest(
+                {"BTC": candles(), "ETH": candles(offset=1)},
+                strategy_names=("trend_breakout",),
+            )
+
     def test_aggregate_open_risk_caps_second_position(self):
         config = PortfolioConfig(
             backtest=BacktestConfig(initial_equity=10_000, risk_fraction=0.0025),

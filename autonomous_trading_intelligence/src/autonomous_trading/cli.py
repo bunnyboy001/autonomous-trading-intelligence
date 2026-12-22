@@ -17,8 +17,11 @@ from .portfolio_backtest import PortfolioConfig, run_portfolio_backtest
 from .research import ParameterScenario, run_parameter_sensitivity
 from .validation import evaluate_chronological_splits, validate_strategy_set
 from .live_feed import CandleStore, LiveCandleCollector
-from .data_pipeline import download_binance_csv
+from .data_pipeline import download_binance_csv, download_bybit_csv
 from .paper_runtime import build_binance_paper_runtime
+from .paper_runtime import build_bybit_paper_runtime
+from .providers import BinancePublicData, BybitPublicData
+from .trade_store import TradeStore
 from .dataset_quality import sha256_file
 
 
@@ -130,20 +133,23 @@ def build_parser() -> argparse.ArgumentParser:
     portfolio.add_argument("--max-daily-loss", type=float, default=0.01)
     portfolio.add_argument("--report", default="reports/portfolio_backtest.json")
 
-    download = sub.add_parser("download", help="download and strictly validate historical Binance spot candles")
+    download = sub.add_parser("download", help="download and strictly validate public spot candles")
+    download.add_argument("--provider", choices=("binance", "bybit"), default="binance")
     download.add_argument("--symbol", required=True)
     download.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
     download.add_argument("--candles", type=int, default=5000)
     download.add_argument("--output", required=True, help="destination OHLCV CSV")
 
-    collect = sub.add_parser("collect", help="collect completed public Binance spot candles")
+    collect = sub.add_parser("collect", help="collect completed public Binance or Bybit spot candles")
+    collect.add_argument("--provider", choices=("binance", "bybit"), default="binance")
     collect.add_argument("--symbols", nargs="+", default=("BTCUSDT", "ETHUSDT", "SOLUSDT"))
     collect.add_argument("--interval", default="1m", choices=tuple(INTERVAL_SECONDS))
     collect.add_argument("--poll-seconds", type=float, default=15)
     collect.add_argument("--cycles", type=int, default=1, help="0 means run continuously")
     collect.add_argument("--db", default="data/live_market.sqlite")
 
-    paper = sub.add_parser("paper-run", help="run live-data forward testing with simulated spot orders only")
+    paper = sub.add_parser("paper-run", help="run public-data forward testing with simulated spot orders only")
+    paper.add_argument("--provider", choices=("binance", "bybit"), default="binance")
     paper.add_argument("--symbols", nargs="+", default=("BTCUSDT", "ETHUSDT", "SOLUSDT"))
     paper.add_argument("--interval", default="1m", choices=tuple(INTERVAL_SECONDS))
     paper.add_argument("--poll-seconds", type=float, default=15)
@@ -154,13 +160,20 @@ def build_parser() -> argparse.ArgumentParser:
                        help="assumed fee per side; not an account-specific quote")
     paper.add_argument("--slippage-rate", type=float, default=0.0005,
                        help="assumed slippage per side")
+
+    paper_report = sub.add_parser(
+        "paper-report", help="read a persisted UTC-day paper performance report"
+    )
+    paper_report.add_argument("--db", default="data/forward_paper.sqlite")
+    paper_report.add_argument("--date", help="UTC date YYYY-MM-DD; defaults to latest report")
     return parser
 
 
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "download":
-        result = download_binance_csv(args.symbol, args.interval, args.candles, args.output)
+        downloader = download_binance_csv if args.provider == "binance" else download_bybit_csv
+        result = downloader(args.symbol, args.interval, args.candles, args.output)
         print(json.dumps({
             "symbol": result["symbol"], "interval": result["interval"],
             "candles_downloaded": result["candles_downloaded"],
@@ -169,10 +182,25 @@ def run_cli(argv: list[str] | None = None) -> int:
         }, indent=2, default=str))
         return 0
 
+    if args.command == "paper-report":
+        store = TradeStore(args.db)
+        if args.date:
+            report = store.get_daily_report(args.date)
+        else:
+            report = store.get_latest_daily_report()
+        if report is None:
+            raise SystemExit("No persisted daily paper report is available.")
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+
     if args.command == "paper-run":
         if args.poll_seconds < 1 or args.cycles < 0:
             raise SystemExit("poll-seconds must be >= 1 and cycles must be >= 0")
-        runtime = build_binance_paper_runtime(
+        runtime_builder = (
+            build_binance_paper_runtime if args.provider == "binance"
+            else build_bybit_paper_runtime
+        )
+        runtime = runtime_builder(
             args.db, args.symbols, args.starting_equity, args.interval,
             args.fee_rate, args.slippage_rate,
         )
@@ -191,7 +219,8 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     if args.command == "collect":
         store = CandleStore(args.db)
-        collector = LiveCandleCollector(store)
+        provider = BinancePublicData() if args.provider == "binance" else BybitPublicData()
+        collector = LiveCandleCollector(store, provider=provider)
         max_cycles = None if args.cycles == 0 else args.cycles
         results = collector.run(args.symbols, args.interval, args.poll_seconds, max_cycles)
         print(json.dumps([item.__dict__ for item in results], indent=2))
