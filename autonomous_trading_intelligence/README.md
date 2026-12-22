@@ -14,6 +14,8 @@ orders, or claim profitability.
   train/validation/test screening.
 - Restart recovery, idempotent signal processing, and portfolio risk controls
   for simulated paper orders.
+- Direct DNS/TCP/TLS/HTTP diagnostics for four public exchanges; a healthy
+  result requires validated completed market candles, not merely an HTTP response.
 
 ## Important
 - Paper mode only. Live execution is intentionally absent.
@@ -31,7 +33,7 @@ python -m pytest -q
 ```
 
 See [FORWARD_TESTING.md](FORWARD_TESTING.md) for historical-data, split-test,
-walk-forward and live-data paper-only commands. See
+walk-forward, network-diagnostic and live-data paper-only commands. See
 [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for verified limitations and
 remaining implementation priorities.
 

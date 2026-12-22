@@ -2,6 +2,25 @@
 
 ## Data sources
 
+Run the read-only direct-network diagnostic before attempting a live-data run:
+
+```bash
+python -m autonomous_trading.cli diagnose-network --timeout 5
+```
+
+It reports DNS, TCP, certificate-verified TLS, HTTP and candle-validation
+stages independently for Binance, Bybit, Gate.io and Coinbase. A 403 means
+access denied for an unknown reason; 451 reports a legal restriction, not a
+proven location. Only validated fresh, contiguous, completed BTC spot candles
+can produce samples under the ignored `data/real_market_samples/` directory.
+Each sample records the public endpoint, observation time, quote currency and
+SHA-256 in the diagnostic output. Binance, Bybit and Gate.io use USDT; Coinbase
+uses USD. Symbols are verified against the response where the API supplies
+them, otherwise the report identifies request-only verification. This command
+tests a direct connection and does not diagnose any configured HTTP proxy.
+Mocked unit tests never establish actual connectivity. Exit status 2 means at
+least one provider failed or returned invalid data.
+
 The Binance adapter is read-only. It tries these public REST hosts in order
 with at most two attempts per host for transient network, rate-limit and server
 errors; exponential backoff and numeric `Retry-After` delays are capped at two
@@ -71,6 +90,24 @@ scenario must have trades and positive returns in both development partitions,
 at least the configured minimum combined trades, and a positive robustness
 score. Selection is a research screen, not a deployment authorization.
 
+For development-only regime, parameter and transaction-cost stress analysis:
+
+```bash
+python -m autonomous_trading.cli research-development \
+  --csv research_runs/synthetic_smoke_2026-12-21/SYNTHETIC_BTC_1h.csv \
+  --symbol SYNTHETIC_BTC --interval 1h --source-kind synthetic \
+  --report reports/synthetic_development.json
+```
+
+The report uses only the first 80% of observations by default and does not
+evaluate the remaining holdout. It compares fixed parameter and fee/slippage
+scenarios, groups trades by the causal signal-candle regime, and separately
+reports single-market marked-portfolio cost stress. It performs no scenario
+selection. `--source-kind` is a caller declaration, not verified provenance.
+The checked-in synthetic fixture was previously used in full-sample smoke
+tests, so its withheld portion is **not** an independent research holdout.
+No actual historical market data is included in this repository.
+
 For a reproducible shared-capital, multi-market simulation with synchronized
 candles, use:
 
@@ -126,7 +163,15 @@ python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
 - `paper-report --date YYYY-MM-DD` retrieves a specific saved day; without
   `--date`, it returns the latest report. Reports are generated from persisted
   paper state and explicitly do not establish live connectivity or profitability.
+- New risk is blocked if any configured symbol is unhealthy, warming up,
+  awaiting initialization, or has missed completed candles. Existing positions
+  retain their paper exit handling when their own feed is healthy. Failed
+  ticker refreshes invalidate marks immediately; daily reports omit marked
+  equity, unrealized P&L, and return when marks are stale or unavailable.
 - Exchange quantity step, minimum/maximum quantity and price tick are read from the selected provider's public instrument-info endpoint at startup.
+- Bybit spot sizing additionally uses its documented base precision,
+  maximum market quantity and minimum order amount. Binance's existing spot
+  connector does not yet enforce every exchange minimum-notional filter.
 - Fee (0.10% per side) and slippage (0.05% per side) are explicit conservative assumptions, not a quote of the user's account fee tier.
 - Spot mode is long-only; short candidates are skipped because spot inventory does not create a short-selling facility.
 - Signals use the latest completed candle. Paper entry uses a subsequent ticker-price snapshot, not the historical candle open.

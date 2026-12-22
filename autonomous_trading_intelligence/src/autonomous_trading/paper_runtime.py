@@ -106,6 +106,43 @@ class PaperMarketRuntime:
         feed = self.collector.collect_once(self.symbols, self.interval, limit=min(self.history_limit, 1000))
         by_symbol = {item.symbol: item for item in feed}
         results: list[RuntimeSymbolResult] = []
+        all_feeds_healthy = all(
+            symbol in by_symbol and by_symbol[symbol].healthy for symbol in self.symbols
+        )
+        histories = {
+            symbol: self.candle_store.load(symbol, self.interval, self.history_limit)
+            for symbol in self.symbols
+            if symbol in by_symbol and by_symbol[symbol].healthy
+        }
+        all_symbols_ready = all_feeds_healthy
+        for symbol in self.symbols:
+            candles = histories.get(symbol, ())
+            previous = self._last_processed.get(symbol)
+            if len(candles) < self.minimum_history or previous is None:
+                all_symbols_ready = False
+            else:
+                latest = candles[-1].timestamp.astimezone(timezone.utc)
+                advance = (latest - previous).total_seconds()
+                if advance not in (0, INTERVAL_SECONDS[self.interval]):
+                    all_symbols_ready = False
+                elif advance and self.trade_store.get_decision(
+                    f"{symbol}|{self.interval}|{latest.isoformat()}"
+                ) is not None:
+                    all_symbols_ready = False
+        mark_errors: dict[str, str] = {}
+        for symbol in {order.symbol for order in self.engine.broker.open_orders}:
+            status = by_symbol.get(symbol)
+            if status is None or not status.healthy:
+                self.engine.invalidate_mark(symbol)
+                mark_errors[symbol] = "feed_unhealthy"
+                continue
+            try:
+                price = self._current_price(symbol)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                self.engine.invalidate_mark(symbol)
+                mark_errors[symbol] = f"{type(exc).__name__}: {exc}"
+            else:
+                self.engine.update_mark(symbol, price, self.collector.clock())
 
         for symbol in self.symbols:
             status = by_symbol.get(symbol)
@@ -116,7 +153,7 @@ class PaperMarketRuntime:
                 ))
                 continue
 
-            candles = self.candle_store.load(symbol, self.interval, self.history_limit)
+            candles = histories[symbol]
             if len(candles) < self.minimum_history:
                 results.append(RuntimeSymbolResult(
                     symbol, candles[-1].timestamp.isoformat() if candles else None,
@@ -137,17 +174,11 @@ class PaperMarketRuntime:
                 results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "initialized; awaiting a newly completed candle"))
                 continue
 
-            # Refresh marks independently of candle cadence so stale marks block new risk.
-            live_price = None
-            if open_for_symbol:
-                try:
-                    live_price = self._current_price(symbol)
-                    self.engine.update_mark(symbol, live_price, self.collector.clock())
-                except Exception:
-                    live_price = None
-
             if previous is not None and latest_utc <= previous:
-                results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), "no_new_completed_candle"))
+                message = "no_new_completed_candle"
+                if symbol in mark_errors:
+                    message += f"; mark_unavailable: {mark_errors[symbol]}"
+                results.append(RuntimeSymbolResult(symbol, latest_utc.isoformat(), message))
                 continue
 
             if (latest_utc - previous).total_seconds() != INTERVAL_SECONDS[self.interval]:
@@ -180,12 +211,16 @@ class PaperMarketRuntime:
                 prior_idea = decision.idea
                 if open_for_symbol:
                     message = "existing_position_open; no additional position for this spot symbol"
+                elif not all_feeds_healthy:
+                    message = "portfolio_feed_unhealthy; new paper risk blocked"
+                elif not all_symbols_ready:
+                    message = "portfolio_data_not_ready; new paper risk blocked"
                 elif self.spot_long_only and prior_idea.side.value != "long":
-                    message = "short_signal_skipped; Binance spot paper mode is long-only"
+                    message = "short_signal_skipped; spot paper mode is long-only"
                 else:
                     try:
                         entry = self._current_price(symbol)
-                    except Exception as exc:
+                    except (OSError, ValueError, TypeError, RuntimeError) as exc:
                         entry = None
                         message = f"ticker_unavailable; no paper order: {type(exc).__name__}: {exc}"
                     if entry is not None:
@@ -220,9 +255,11 @@ class PaperMarketRuntime:
             if any(o.symbol == symbol for o in self.engine.broker.open_orders):
                 try:
                     current_mark = self._current_price(symbol)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    self.engine.invalidate_mark(symbol)
+                    message += f"; mark_unavailable: {type(exc).__name__}: {exc}"
+                else:
                     self.engine.update_mark(symbol, current_mark, self.collector.clock())
-                except Exception:
-                    pass  # stale-mark guard blocks additional risk until recovered
 
             order_id = event.order.order_id if event and event.order else None
             outcome = (

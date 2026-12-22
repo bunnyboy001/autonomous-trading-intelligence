@@ -4,5 +4,6 @@ __pycache__/
 .env
 data/raw/
 data/processed/
+data/real_market_samples/
 reports/
 *.sqlite3

@@ -20,6 +20,7 @@ class InstrumentSpec:
     maximum_quantity: float
     fee_rate: float = 0.0
     slippage_rate: float = 0.0
+    minimum_notional: float = 0.0
 
     def __post_init__(self):
         vals = (self.point_value, self.tick_size, self.quantity_step,
@@ -30,6 +31,8 @@ class InstrumentSpec:
             raise ValueError("minimum_quantity cannot exceed maximum_quantity")
         if not 0 <= self.fee_rate < 1 or not 0 <= self.slippage_rate < 1:
             raise ValueError("fee and slippage rates must be in [0, 1)")
+        if not isfinite(self.minimum_notional) or self.minimum_notional < 0:
+            raise ValueError("minimum_notional must be finite and non-negative")
 
 
 @dataclass(frozen=True)
@@ -114,6 +117,9 @@ def size_position(
     if qty + 1e-12 < spec.minimum_quantity:
         return SizedPosition(False, 0, 0, 0, 0,
                              "Risk budget is below the instrument minimum quantity.")
+    if qty * entry * (1 - spec.slippage_rate) * spec.point_value < spec.minimum_notional:
+        return SizedPosition(False, 0, 0, 0, 0,
+                             "Risk budget is below the instrument minimum notional.")
     stop_risk = qty * per_unit_stop
     costs = qty * per_unit_cost
     total = stop_risk + costs

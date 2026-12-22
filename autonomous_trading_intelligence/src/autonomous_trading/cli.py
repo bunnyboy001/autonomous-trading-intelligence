@@ -14,7 +14,7 @@ from .market_data import ingest_csv
 from .reporting import build_report, build_validation_report, write_json_report, write_trade_csv
 from .reporting import build_chronological_report, build_portfolio_report, build_sensitivity_report
 from .portfolio_backtest import PortfolioConfig, run_portfolio_backtest
-from .research import ParameterScenario, run_parameter_sensitivity
+from .research import ParameterScenario, run_development_diagnostics, run_parameter_sensitivity
 from .validation import evaluate_chronological_splits, validate_strategy_set
 from .live_feed import CandleStore, LiveCandleCollector
 from .data_pipeline import download_binance_csv, download_bybit_csv
@@ -23,6 +23,7 @@ from .paper_runtime import build_bybit_paper_runtime
 from .providers import BinancePublicData, BybitPublicData
 from .trade_store import TradeStore
 from .dataset_quality import sha256_file
+from .network_diagnostics import run_diagnostics
 
 
 INTERVAL_SECONDS = {
@@ -166,11 +167,67 @@ def build_parser() -> argparse.ArgumentParser:
     )
     paper_report.add_argument("--db", default="data/forward_paper.sqlite")
     paper_report.add_argument("--date", help="UTC date YYYY-MM-DD; defaults to latest report")
+
+    diagnose = sub.add_parser(
+        "diagnose-network", help="probe public market DNS, TCP, TLS, HTTP and candle validity"
+    )
+    diagnose.add_argument("--timeout", type=float, default=5.0, help="per-stage timeout in seconds")
+    diagnose.add_argument(
+        "--sample-dir", type=Path, default=Path("data/real_market_samples"),
+        help="directory for validated public market samples (never synthetic fixtures)",
+    )
+    development = sub.add_parser(
+        "research-development", help="compare fixed regimes and stress cases without evaluating the holdout"
+    )
+    development.add_argument("--csv", required=True)
+    development.add_argument("--symbol", required=True)
+    development.add_argument("--interval", required=True, choices=tuple(INTERVAL_SECONDS))
+    development.add_argument("--source-kind", required=True, choices=("synthetic", "historical_unverified"))
+    development.add_argument("--holdout-fraction", type=float, default=0.20)
+    development.add_argument("--report", required=True)
     return parser
 
 
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "diagnose-network":
+        report = run_diagnostics(args.timeout, args.sample_dir)
+        print(json.dumps(report, indent=2))
+        return 0 if all(
+            item["market_data"]["status"] == "validated" for item in report["providers"]
+        ) else 2
+    if args.command == "research-development":
+        source = Path(args.csv)
+        destination = Path(args.report).resolve()
+        if destination in {source.resolve(), source.resolve().with_suffix(source.suffix + ".manifest.json")}:
+            raise SystemExit("Report cannot overwrite the input CSV or its manifest.")
+        digest = sha256_file(source)
+        ingestion = ingest_csv(source, expected_interval_seconds=INTERVAL_SECONDS[args.interval])
+        if digest != sha256_file(source):
+            raise SystemExit("CSV changed while being read.")
+        if not ingestion.report.passed:
+            raise SystemExit("Refusing invalid or gapped input.")
+        if not ingestion.candles or (
+            datetime.now(timezone.utc) - ingestion.candles[-1].timestamp
+        ).total_seconds() < INTERVAL_SECONDS[args.interval]:
+            raise SystemExit("Latest candle is incomplete or in the future.")
+        report = run_development_diagnostics(
+            ingestion.candles, holdout_fraction=args.holdout_fraction
+        )
+        report.update({
+            "instrument": args.symbol, "interval": args.interval,
+            "source_csv": str(source), "source_sha256": digest,
+            "source_kind": args.source_kind, "source_kind_verified": False,
+            "data_quality": asdict(ingestion.report),
+        })
+        write_json_report(report, args.report)
+        print(json.dumps({
+            "source_kind": args.source_kind,
+            "development_candles": report["development_candles"],
+            "holdout_evaluated": report["holdout_evaluated"],
+            "report": args.report,
+        }, indent=2))
+        return 0
     if args.command == "download":
         downloader = download_binance_csv if args.provider == "binance" else download_bybit_csv
         result = downloader(args.symbol, args.interval, args.candles, args.output)

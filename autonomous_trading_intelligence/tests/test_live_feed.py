@@ -89,6 +89,14 @@ class LiveFeedTests(unittest.TestCase):
         self.assertFalse(cycle.healthy)
         self.assertIn("stale", cycle.message)
 
+    def test_freshness_is_measured_after_response_arrives(self):
+        readings = iter([self.now, self.now + timedelta(minutes=10)])
+        cycle = LiveCandleCollector(
+            CandleStore(self.db), FakeProvider(self.candles), clock=lambda: next(readings)
+        ).collect_once(["BTCUSDT"])[0]
+        self.assertFalse(cycle.healthy)
+        self.assertIn("stale", cycle.message)
+
     def test_provider_failure_is_recorded_and_not_raised(self):
         store = CandleStore(self.db)
         cycle = LiveCandleCollector(store, FakeProvider(error=RuntimeError("offline")),

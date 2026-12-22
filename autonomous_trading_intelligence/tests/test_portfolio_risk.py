@@ -26,6 +26,14 @@ class PortfolioRiskTests(unittest.TestCase):
                                entry=100, stop=99, spec=spec)
         self.assertFalse(result.approved)
 
+    def test_rejects_below_minimum_notional_without_increasing_risk(self):
+        spec = InstrumentSpec("X", 1, 0.01, 0.01, 0.01, 100, minimum_notional=50)
+        result = size_position(
+            equity=1000, risk_fraction=0.0025, entry=100, stop=90, spec=spec,
+        )
+        self.assertFalse(result.approved)
+        self.assertIn("minimum notional", result.reason)
+
     def test_invalid_instrument_spec_rejected(self):
         with self.assertRaises(ValueError):
             InstrumentSpec("X", 0, 0.01, 0.1, 0.1, 10)

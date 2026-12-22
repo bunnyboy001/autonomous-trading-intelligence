@@ -144,7 +144,11 @@ def build_daily_paper_report(
 ) -> dict[str, Any]:
     """Summarize persisted paper activity and current marked equity for one UTC day."""
     orders = activity["orders"]
-    closed = [order for order in orders if order["closed_at"] is not None]
+    closed = [
+        order for order in orders
+        if order["closed_at"] is not None
+        and order["closed_at"].startswith(report_date + "T")
+    ]
     wins = [order for order in closed if order["net_pnl"] > 0]
     losses = [order for order in closed if order["net_pnl"] < 0]
     gross_profit = sum(order["net_pnl"] for order in wins)
@@ -167,15 +171,15 @@ def build_daily_paper_report(
         "equity": {
             "start_of_day_baseline": snapshot.start_of_day_equity,
             "realized_pnl_today": snapshot.realized_pnl_today,
-            "unrealized_pnl": snapshot.unrealized_pnl,
-            "marked_equity": snapshot.marked_equity,
+            "unrealized_pnl": None if snapshot.mark_data_stale else snapshot.unrealized_pnl,
+            "marked_equity": None if snapshot.mark_data_stale else snapshot.marked_equity,
             "daily_return_pct": (
                 (snapshot.marked_equity / snapshot.start_of_day_equity - 1) * 100
-                if baseline_available else None
+                if baseline_available and not snapshot.mark_data_stale else None
             ),
             "baseline_available": baseline_available,
             "peak_equity": snapshot.peak_equity,
-            "drawdown_fraction": snapshot.drawdown_fraction,
+            "drawdown_fraction": None if snapshot.mark_data_stale else snapshot.drawdown_fraction,
             "daily_loss_locked": snapshot.daily_loss_limit_reached,
             "mark_data_stale": snapshot.mark_data_stale,
             "open_positions": snapshot.open_positions,
@@ -209,6 +213,7 @@ def build_daily_paper_report(
         "limitations": [
             "Paper simulation only; this report does not evidence live connectivity or profitable performance.",
             "Daily return is omitted when the carried-position baseline is uncertain.",
+            "Marked values are omitted if any open-position mark is missing or stale.",
             "Closed-trade statistics exclude unrealized P&L, which is reported separately in marked equity.",
         ],
     }

@@ -6,7 +6,7 @@ from autonomous_trading.backtest import BacktestResult
 from autonomous_trading.market_data import Candle
 from autonomous_trading.research import (
     CostScenario, ParameterScenario, run_cost_stress,
-    run_parameter_sensitivity, run_research_matrix,
+    run_development_diagnostics, run_parameter_sensitivity, run_research_matrix,
 )
 
 
@@ -38,6 +38,20 @@ class ResearchTests(unittest.TestCase):
     def test_invalid_cost_scenario_is_rejected(self):
         with self.assertRaises(ValueError):
             CostScenario("bad", -0.1, 0.0)
+
+    def test_development_regime_and_stress_do_not_evaluate_holdout(self):
+        rows = candles(260)
+        changed = list(rows)
+        for index in range(208, len(changed)):
+            row = changed[index]
+            changed[index] = Candle(row.timestamp, 300, 400, 200, 350, 999)
+        first = run_development_diagnostics(rows)
+        second = run_development_diagnostics(changed)
+        self.assertEqual(first, second)
+        self.assertFalse(first["holdout_evaluated"])
+        self.assertEqual(first["development_candles"], 208)
+        self.assertEqual(len(first["comparisons"]), 12)
+        self.assertEqual(len(first["marked_portfolio_cost_stress"]), 4)
 
     def test_parameter_sensitivity_selection_never_uses_holdout(self):
         rows = candles(360)

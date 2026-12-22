@@ -51,6 +51,16 @@ The read-only Bybit public adapter is implemented and mock-tested against
 [instrument-filter](https://bybit-exchange.github.io/docs/v5/market/instrument)
 schemas; live connectivity remains unverified.
 
+On 2026-12-22 at 02:58:48 UTC, the new direct-network diagnostic independently
+tested Binance (`data-api.binance.vision`), Bybit (`api.bybit.com`), Gate.io
+(`api.gateio.ws`) and Coinbase (`api.exchange.coinbase.com`). All four failed
+DNS with `No address associated with hostname`; TCP, TLS and HTTP were not
+attempted. No geographic HTTP restriction, market response or real data sample
+was observed. At 03:00:50 UTC, a direct control probe to `www.github.com`
+resolved, established TCP and certificate-verified TLS 1.3, and received HTTP
+301. These tests describe this runtime's direct network path, not exchange
+availability elsewhere; proxy paths were not tested by this diagnostic.
+
 ## Findings, severity-ranked
 
 ### Critical — no evidence supports live operation or strategy profitability
@@ -104,6 +114,14 @@ schemas; live connectivity remains unverified.
   mixing. These implementations are mock-tested only because market hosts
   still fail DNS here. Persisted per-host diagnostic evidence and automatic
   gap recovery remain incomplete.
+- The new `diagnose-network` command records per-stage timestamps, DNS
+  addresses, transport/TLS/HTTP outcomes and validated completed-candle
+  evidence separately. It writes checksummed real samples only after response
+  validation; no sample was produced in the failed direct probe.
+- Bybit spot instrument parsing previously used derivatives-style `qtyStep`
+  and `maxOrderQty` fields. It now uses documented spot `basePrecision`,
+  `maxMarketOrderQty` and `minOrderAmt`; sizing rejects orders below the
+  minimum amount. Public endpoint behavior remains unverified here.
 - The collector validates timestamps, OHLCV, continuity, stored-history gaps,
   and revisions. It fails closed rather than autonomously repairing gaps.
 - Gold and equity-index data sources and specifications are not implemented;
@@ -124,6 +142,11 @@ schemas; live connectivity remains unverified.
   paper artifact and does not attest that a source response was live.
 - Persisted market marks are not trusted after restart. An open position remains
   stale until a fresh live ticker is received, blocking additional risk.
+- A configured symbol's unhealthy feed or missed-candle/warmup state now blocks
+  new portfolio risk on other symbols. Failed ticker refreshes invalidate marks
+  immediately; reports omit unreliable marked equity and unrealized P&L.
+  A synthetic end-to-end test covers feed, decision, paper fill, persistence,
+  restart and duplicate-candle handling; it is not live forward evidence.
 - Runtime locks on another host cannot be validated and intentionally fail
   closed. A local PID lock is conservative and may need operator intervention
   in unusual PID-reuse or host-recovery cases.
@@ -190,3 +213,16 @@ schemas; live connectivity remains unverified.
 
 Do not add strategies or describe the system as profitable until the recovery,
 data, and research foundations above produce independently verifiable evidence.
+
+## Development-only synthetic research check
+
+The only available candle CSV is explicitly synthetic. A 2026-12-22
+development-only run analyzed its first 2,400 of 3,000 bars, leaving the final
+600 unevaluated in this run. It compared both strategies, causal signal-candle
+regimes, three fixed parameter settings and baseline/stressed costs. In the
+single-market marked portfolio, trend baseline/stressed returns were +3.19%
+and -4.41%, and mean-reversion returns were -8.04% and -12.40%, respectively.
+These are synthetic software diagnostics, not historical market results or
+profitability evidence. Previous checked-in smoke tests used the full synthetic
+fixture, so its withheld portion is not an independent holdout. No actual
+historical market dataset was available for a real multi-market backtest.

@@ -101,6 +101,8 @@ class BinancePublicData:
             raise ValueError("Use a valid Binance spot symbol such as BTCUSDT")
         payload = self._request_payload("/api/v3/ticker/price", {"symbol": symbol.upper()})
         try:
+            if payload["symbol"] != symbol.upper():
+                raise MarketDataError("Ticker response does not match the requested symbol")
             price = float(payload["price"])
         except (TypeError, KeyError, ValueError) as exc:
             raise MarketDataError("Malformed ticker-price response") from exc
@@ -371,7 +373,10 @@ class BybitPublicData:
             params["end"] = int(end_time_ms)
         payload = self._request_payload("/v5/market/kline", params)
         try:
-            rows = payload["result"]["list"]
+            result = payload["result"]
+            if result["category"] != "spot" or result["symbol"] != params["symbol"]:
+                raise MarketDataError("Bybit candle response does not match requested spot symbol")
+            rows = result["list"]
         except (KeyError, TypeError) as exc:
             raise MarketDataError("Unexpected Bybit kline response shape") from exc
         if not isinstance(rows, list):
@@ -418,7 +423,10 @@ class BybitPublicData:
             "/v5/market/tickers", {"category": "spot", "symbol": self._symbol(symbol)}
         )
         try:
-            rows = payload["result"]["list"]
+            result = payload["result"]
+            if result["category"] != "spot":
+                raise MarketDataError("Bybit ticker category is not spot")
+            rows = result["list"]
             row = next(item for item in rows if item["symbol"] == symbol.upper())
             price = float(row["lastPrice"])
         except (KeyError, StopIteration, TypeError, ValueError) as exc:
@@ -437,21 +445,29 @@ class BybitPublicData:
             {"category": "spot", "symbol": normalized},
         )
         try:
+            if payload["result"]["category"] != "spot":
+                raise MarketDataError("Bybit instrument category is not spot")
             row = next(
                 item for item in payload["result"]["list"]
                 if item["symbol"] == normalized
             )
             if row.get("status") != "Trading":
                 raise MarketDataError(f"{normalized} is not currently trading")
+            lot = row["lotSizeFilter"]
+            step = float(lot["basePrecision"])
+            minimum_notional = float(lot["minOrderAmt"])
+            if not isfinite(minimum_notional) or minimum_notional <= 0:
+                raise MarketDataError("Bybit spot minimum order amount must be positive")
             spec = InstrumentSpec(
                 symbol=normalized,
                 point_value=1.0,
                 tick_size=float(row["priceFilter"]["tickSize"]),
-                quantity_step=float(row["lotSizeFilter"]["qtyStep"]),
-                minimum_quantity=float(row["lotSizeFilter"]["minOrderQty"]),
-                maximum_quantity=float(row["lotSizeFilter"]["maxOrderQty"]),
+                quantity_step=step,
+                minimum_quantity=max(step, float(lot["minOrderQty"])),
+                maximum_quantity=float(lot["maxMarketOrderQty"]),
                 fee_rate=fee_rate,
                 slippage_rate=slippage_rate,
+                minimum_notional=minimum_notional,
             )
         except (KeyError, StopIteration, TypeError, ValueError) as exc:
             if isinstance(exc, MarketDataError):

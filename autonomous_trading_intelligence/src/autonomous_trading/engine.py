@@ -78,10 +78,16 @@ class PaperTradingEngine:
         self.persist_runtime_state()
 
     def _configuration(self) -> dict:
+        def specification(spec: InstrumentSpec) -> dict:
+            values = asdict(spec)
+            if values["minimum_notional"] == 0:
+                del values["minimum_notional"]
+            return values
+
         return {
             "risk": asdict(self.risk_config),
             "instrument_specs": {
-                symbol: asdict(spec)
+                symbol: specification(spec)
                 for symbol, spec in sorted(self.instrument_specs.items())
             },
             "maximum_drawdown_fraction": self.drawdown_guard.maximum_drawdown_fraction,
@@ -378,6 +384,11 @@ class PaperTradingEngine:
             if marked_equity <= self._start_of_day_equity - loss_limit + 1e-9:
                 self._daily_loss_locked = True
         self.persist_runtime_state()
+
+    def invalidate_mark(self, symbol: str) -> None:
+        """Immediately fail closed on missing current market data."""
+        if self._marks.pop(symbol, None) is not None:
+            self.persist_runtime_state()
 
     def on_bar(
         self, symbol: str, high: float, low: float, close: float,

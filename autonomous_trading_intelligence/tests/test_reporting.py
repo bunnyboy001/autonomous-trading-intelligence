@@ -7,7 +7,8 @@ from pathlib import Path
 from autonomous_trading.backtest import BacktestResult
 from autonomous_trading.market_data import Candle
 from autonomous_trading.reporting import (
-    build_chronological_report, build_report, write_json_report, write_trade_csv,
+    build_chronological_report, build_daily_paper_report, build_report,
+    write_json_report, write_trade_csv,
 )
 from autonomous_trading.validation import evaluate_chronological_splits
 from autonomous_trading.research import ParameterScenario, run_parameter_sensitivity
@@ -69,6 +70,31 @@ class ReportingTests(unittest.TestCase):
             target = Path(directory) / "trades.csv"
             write_trade_csv(self.result, target)
             self.assertIn("net_pnl", target.read_text(encoding="utf-8").splitlines()[0])
+
+    def test_daily_report_excludes_other_days_closures_and_stale_equity(self):
+        from autonomous_trading.engine import EngineSnapshot
+
+        snapshot = EngineSnapshot(
+            equity=10000, start_of_day_equity=10000, realized_pnl_today=0,
+            open_positions=1, open_risk_amount=10, daily_loss_limit_reached=False,
+            marked_equity=10000, mark_data_stale=True,
+        )
+        report = build_daily_paper_report(
+            report_date="2026-12-22",
+            generated_at_utc="2026-12-22T12:00:00+00:00",
+            snapshot=snapshot,
+            activity={
+                "orders": [{
+                    "opened_at": "2026-12-22T01:00:00+00:00",
+                    "closed_at": "2026-12-23T01:00:00+00:00",
+                    "net_pnl": 10, "gross_pnl": 11, "fees": 1,
+                }],
+                "decisions": [], "feeds": [],
+            },
+        )
+        self.assertEqual(report["trading"]["trades_closed_today"], 0)
+        self.assertIsNone(report["equity"]["marked_equity"])
+        self.assertIsNone(report["equity"]["daily_return_pct"])
 
     def test_chronological_report_records_disjoint_ranges_and_source_hash(self):
         evaluation = evaluate_chronological_splits(_candles(360))

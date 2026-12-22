@@ -218,6 +218,7 @@ class LiveCandleCollector:
             observed_latest = None
             try:
                 candles = self.provider.fetch_klines(symbol, interval, limit)
+                observed = self.clock().astimezone(timezone.utc)
                 fetched_count = len(candles)
                 if not candles:
                     raise MarketDataError("No completed candles returned")

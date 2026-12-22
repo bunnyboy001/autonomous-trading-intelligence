@@ -156,6 +156,44 @@ class PaperRuntimeTests(unittest.TestCase):
         self.assertEqual(len(broker.open_orders), 0)
         self.assertEqual(trade_store.list_orders()[0]["exit_reason"], "target")
 
+    def test_synthetic_feed_to_order_survives_restart_without_duplicate_decision(self):
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        from autonomous_trading.models import Side, TradeIdea
+
+        now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        history = tuple(
+            Candle(now - timedelta(minutes=100 - i), 100, 101, 99, 100, 10)
+            for i in range(100)
+        )
+        provider = FakeProvider(history)
+        runtime = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        runtime.collector.clock = lambda: now + timedelta(seconds=30)
+        runtime.run_once()
+        provider.candles += (Candle(now, 100, 101, 99, 100, 10),)
+        runtime.collector.clock = lambda: now + timedelta(minutes=1, seconds=30)
+        idea = TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9)
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "synthetic signal")):
+            cycle = runtime.run_once()
+        self.assertEqual(cycle.open_positions, 1)
+        self.assertEqual(runtime.trade_store.list_decisions()[0]["outcome"], "accepted")
+        runtime.close()
+
+        restored = build_paper_runtime(
+            str(self.db), ["BTCUSDT"], {"BTCUSDT": self.spec}, provider=provider
+        )
+        self.addCleanup(restored.close)
+        self.assertEqual(len(restored.engine.broker.open_orders), 1)
+        self.assertTrue(restored.engine.snapshot().mark_data_stale)
+        restored.collector.clock = lambda: now + timedelta(minutes=1, seconds=30)
+        repeated = restored.run_once()
+        self.assertEqual(repeated.symbols[0].decision, "no_new_completed_candle")
+        self.assertEqual(len(restored.trade_store.list_orders()), 1)
+        self.assertEqual(len(restored.trade_store.list_decisions()), 1)
+
     def test_runtime_cursor_survives_reconstruction(self):
         first = self.make_runtime()
         first.run_once()
@@ -226,6 +264,91 @@ class PaperRuntimeTests(unittest.TestCase):
         self.assertFalse(cycle.feed[0].healthy)
         self.assertIn("feed_unhealthy", cycle.symbols[0].decision)
         self.assertEqual(cycle.open_positions, 0)
+
+    def test_unhealthy_other_market_blocks_new_portfolio_risk(self):
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        from autonomous_trading.models import Side, TradeIdea
+
+        class PartiallyOfflineProvider(FakeProvider):
+            def fetch_klines(self, symbol, interval, limit):
+                if symbol == "ETHUSDT":
+                    raise RuntimeError("ETH feed unavailable")
+                return super().fetch_klines(symbol, interval, limit)
+
+        provider = PartiallyOfflineProvider(self.candles)
+        store = CandleStore(self.db)
+        engine = PaperTradingEngine(
+            PaperBroker(), TradeStore(self.db), instrument_specs={"BTCUSDT": self.spec}
+        )
+        collector = LiveCandleCollector(store, provider, clock=lambda: self.now)
+        runtime = PaperMarketRuntime(
+            collector, store, engine, ["BTCUSDT", "ETHUSDT"], interval="1m"
+        )
+        runtime.run_once()
+        self.now += timedelta(minutes=1)
+        provider.candles += (Candle(self.now - timedelta(minutes=1), 100, 101, 99, 100, 10),)
+        idea = TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9)
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "synthetic signal")):
+            result = runtime.run_once()
+        self.assertIn("portfolio_feed_unhealthy", result.symbols[0].decision)
+        self.assertEqual(result.open_positions, 0)
+        self.assertEqual(runtime.trade_store.list_decisions()[0]["outcome"], "skipped")
+
+    def test_ticker_failure_immediately_invalidates_existing_mark(self):
+        from autonomous_trading.models import Side, TradeIdea
+
+        provider = FakeProvider(self.candles)
+        runtime = self.make_runtime(provider)
+        event = runtime.engine.consider(
+            TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9), signal_key="synthetic"
+        )
+        self.assertTrue(event.accepted)
+        self.assertFalse(runtime.engine.snapshot().mark_data_stale)
+        provider.fetch_last_price = None
+        runtime.run_once()
+        self.assertTrue(runtime.engine.snapshot().mark_data_stale)
+        report = runtime.trade_store.get_latest_daily_report()
+        self.assertIsNone(report["equity"]["marked_equity"])
+        self.assertIsNone(report["equity"]["daily_return_pct"])
+
+    def test_missed_candles_in_other_market_block_new_risk(self):
+        from unittest.mock import patch
+        from autonomous_trading.decision import Decision
+        from autonomous_trading.models import Side, TradeIdea
+
+        class SplitProvider(FakeProvider):
+            def __init__(self, history):
+                super().__init__(history)
+                self.by_symbol = {"BTCUSDT": tuple(history), "ETHUSDT": tuple(history)}
+
+            def fetch_klines(self, symbol, interval, limit):
+                return self.by_symbol[symbol][-limit:]
+
+        provider = SplitProvider(self.candles)
+        store = CandleStore(self.db)
+        engine = PaperTradingEngine(
+            PaperBroker(), TradeStore(self.db), instrument_specs={"BTCUSDT": self.spec}
+        )
+        collector = LiveCandleCollector(store, provider, clock=lambda: self.now)
+        runtime = PaperMarketRuntime(
+            collector, store, engine, ["BTCUSDT", "ETHUSDT"], interval="1m"
+        )
+        runtime.run_once()
+        new_candle = Candle(self.now, 100, 101, 99, 100, 10)
+        provider.by_symbol["BTCUSDT"] += (new_candle,)
+        provider.by_symbol["ETHUSDT"] += (
+            new_candle, Candle(self.now + timedelta(minutes=1), 100, 101, 99, 100, 10)
+        )
+        self.now += timedelta(minutes=2)
+        idea = TradeIdea("BTCUSDT", Side.LONG, 100, 98, 104, .9)
+        with patch("autonomous_trading.paper_runtime.make_decision",
+                   return_value=Decision(idea, "trending_up", "synthetic signal")):
+            result = runtime.run_once()
+        self.assertIn("portfolio_data_not_ready", result.symbols[0].decision)
+        self.assertIn("missed_candles", result.symbols[1].decision)
+        self.assertEqual(result.open_positions, 0)
 
     def test_restart_restores_open_order_equity_and_requires_fresh_mark(self):
         from autonomous_trading.models import Side, TradeIdea

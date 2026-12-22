@@ -10,6 +10,9 @@ from .backtest import BacktestConfig, BacktestResult, run_backtest
 from .market_data import Candle
 from .robustness import RobustnessResult, analyze_trade_robustness
 from .validation import StrategyValidation, validate_strategy_set
+from .features import build_features
+from .regime import classify_regime
+from .portfolio_backtest import PortfolioConfig, run_portfolio_backtest
 
 
 @dataclass(frozen=True)
@@ -307,3 +310,90 @@ def run_cost_stress(
                     scenario.slippage_rate, result
                 ))
     return tuple(output)
+
+
+def run_development_diagnostics(
+    candles: Sequence[Candle],
+    *,
+    holdout_fraction: float = 0.20,
+) -> dict:
+    """Compare fixed scenarios on development data; never backtest the final holdout."""
+    if not isfinite(holdout_fraction) or not 0 < holdout_fraction < 1:
+        raise ValueError("holdout_fraction must be between zero and one")
+    cutoff = int(len(candles) * (1 - holdout_fraction))
+    if cutoff < 61 or cutoff >= len(candles):
+        raise ValueError("At least 61 development candles and one held-out candle are required")
+    development = tuple(candles[:cutoff])
+    if any(a.timestamp >= b.timestamp for a, b in zip(candles, candles[1:])):
+        raise ValueError("Candles must be strictly chronological and unique")
+    features = build_features(development)
+    regime_at_entry = {
+        features[index].candle.timestamp.isoformat(): classify_regime(features[index - 1]).label
+        for index in range(1, len(features))
+    }
+    scenarios = (
+        ("baseline", None),
+        ("wider_stop", {"stop_atr_multiplier": 2.0}),
+        ("higher_signal_threshold", {"minimum_score": 0.8}),
+    )
+    costs = (
+        ("baseline", 0.0005, 0.0002),
+        ("stressed", 0.002, 0.001),
+    )
+    comparisons = []
+    portfolio_stress = []
+    for strategy in ("trend_breakout", "mean_reversion"):
+        defaults = {
+            "minimum_score": 0.70 if strategy == "trend_breakout" else 0.72,
+            "stop_atr_multiplier": 1.5 if strategy == "trend_breakout" else 1.25,
+            "reward_risk": 2.0,
+        }
+        for cost_name, fee, slippage in costs:
+            config = BacktestConfig(fee_rate=fee, slippage_rate=slippage)
+            for parameter_name, parameters in scenarios:
+                applied_parameters = {**defaults, **(parameters or {})}
+                result = run_backtest(
+                    development, strategy, config, strategy_parameters=applied_parameters
+                )
+                regimes: dict[str, dict] = {}
+                for trade in result.trades:
+                    label = regime_at_entry[trade.entry_time]
+                    bucket = regimes.setdefault(label, {"trades": 0, "net_pnl": 0.0})
+                    bucket["trades"] += 1
+                    bucket["net_pnl"] += trade.net_pnl
+                comparisons.append({
+                    "strategy": strategy, "cost_scenario": cost_name,
+                    "fee_rate": fee, "slippage_rate": slippage,
+                    "parameter_scenario": parameter_name, "parameters": applied_parameters,
+                    "trade_count": result.trade_count, "return_pct": result.return_pct,
+                    "max_drawdown_pct": result.max_drawdown_pct, "regimes_at_signal": regimes,
+                })
+            portfolio = run_portfolio_backtest(
+                {"development_market": development}, (strategy,),
+                PortfolioConfig(backtest=config),
+            )
+            portfolio_stress.append({
+                "strategy": strategy, "cost_scenario": cost_name,
+                "fee_rate": fee, "slippage_rate": slippage,
+                "trade_count": portfolio.trade_count, "return_pct": portfolio.return_pct,
+                "max_marked_drawdown_pct": portfolio.max_drawdown_pct,
+            })
+    return {
+        "report_version": 1,
+        "run_type": "development_only_regime_and_stress",
+        "execution_mode": "simulation_only",
+        "development_candles": cutoff,
+        "development_first_utc": development[0].timestamp.isoformat(),
+        "development_last_utc": development[-1].timestamp.isoformat(),
+        "holdout_candles": len(candles) - cutoff,
+        "holdout_evaluated": False,
+        "comparisons": comparisons,
+        "marked_portfolio_cost_stress": portfolio_stress,
+        "limitations": [
+            "Descriptive development-only screening; no scenario is selected or validated.",
+            "Regime is classified from the completed signal candle before entry.",
+            "Single-market portfolio simulation assumes point value 1 and omits intrabar paths.",
+            "Costs are assumptions and cannot bound gap losses.",
+            "Synthetic or unverified inputs are not evidence of market performance.",
+        ],
+    }

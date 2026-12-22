@@ -270,7 +270,7 @@ class ProviderTests(unittest.TestCase):
             [str(older), "100", "103", "99", "102", "10", "1020"],
         ]
         with patch.object(provider, "_request_payload", return_value={
-            "retCode": 0, "result": {"list": rows},
+            "retCode": 0, "result": {"category": "spot", "symbol": "BTCUSDT", "list": rows},
         }) as request:
             candles = provider.fetch_klines("BTCUSDT", "1h", 2)
         self.assertEqual(len(candles), 1)
@@ -283,7 +283,7 @@ class ProviderTests(unittest.TestCase):
     def test_bybit_kline_rejects_bad_schema_and_unsupported_interval(self):
         provider = BybitPublicData()
         with patch.object(provider, "_request_payload", return_value={
-            "retCode": 0, "result": {"list": "not-a-list"},
+            "retCode": 0, "result": {"category": "spot", "symbol": "BTCUSDT", "list": "not-a-list"},
         }):
             with self.assertRaisesRegex(MarketDataError, "must be an array"):
                 provider.fetch_klines("BTCUSDT", "1h", 5)
@@ -293,14 +293,17 @@ class ProviderTests(unittest.TestCase):
     def test_bybit_public_ticker_and_spot_filters_are_validated(self):
         provider = BybitPublicData()
         with patch.object(provider, "_request_payload", return_value={
-            "retCode": 0, "result": {"list": [{"symbol": "BTCUSDT", "lastPrice": "65000.5"}]},
+            "retCode": 0, "result": {"category": "spot", "list": [
+                {"symbol": "BTCUSDT", "lastPrice": "65000.5"}
+            ]},
         }):
             self.assertEqual(provider.fetch_last_price("BTCUSDT"), 65000.5)
-        instrument_payload = {"retCode": 0, "result": {"list": [{
+        instrument_payload = {"retCode": 0, "result": {"category": "spot", "list": [{
             "symbol": "BTCUSDT", "status": "Trading",
             "priceFilter": {"tickSize": "0.01"},
             "lotSizeFilter": {
-                "qtyStep": "0.00001", "minOrderQty": "0.00001", "maxOrderQty": "9000",
+                "basePrecision": "0.00001", "minOrderQty": "0.00001",
+                "maxMarketOrderQty": "9000", "minOrderAmt": "5",
             },
         }]}}
         with patch.object(provider, "_request_payload", return_value=instrument_payload):
@@ -311,6 +314,34 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(spec.quantity_step, 0.00001)
         self.assertEqual(spec.fee_rate, 0.001)
         self.assertEqual(spec.slippage_rate, 0.0005)
+        self.assertEqual(spec.minimum_notional, 5)
+
+    def test_bybit_spot_filters_fail_closed_when_notional_is_missing(self):
+        provider = BybitPublicData()
+        payload = {"result": {"category": "spot", "list": [{
+            "symbol": "BTCUSDT", "status": "Trading",
+            "priceFilter": {"tickSize": "0.01"},
+            "lotSizeFilter": {
+                "basePrecision": "0.00001", "minOrderQty": "0.00001",
+                "maxMarketOrderQty": "9000",
+            },
+        }]}}
+        with patch.object(provider, "_request_payload", return_value=payload):
+            with self.assertRaisesRegex(MarketDataError, "instrument filters"):
+                provider.fetch_instrument_spec("BTCUSDT")
+
+    def test_ticker_and_candle_responses_must_match_requested_symbol(self):
+        with patch.object(self.provider, "_request_payload", return_value={
+            "symbol": "ETHUSDT", "price": "100",
+        }):
+            with self.assertRaisesRegex(MarketDataError, "requested symbol"):
+                self.provider.fetch_last_price("BTCUSDT")
+        provider = BybitPublicData()
+        with patch.object(provider, "_request_payload", return_value={
+            "result": {"category": "spot", "symbol": "ETHUSDT", "list": []},
+        }):
+            with self.assertRaisesRegex(MarketDataError, "requested spot symbol"):
+                provider.fetch_klines("BTCUSDT")
 
     def test_bybit_history_paginates_before_oldest_timestamp(self):
         from datetime import timedelta
