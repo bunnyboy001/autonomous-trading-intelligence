@@ -40,6 +40,17 @@ walk-forward, network-diagnostic and live-data paper-only commands. See
 [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for verified limitations and
 remaining implementation priorities.
 
+Run the portable public-data diagnostic without starting the trading engine:
+
+```bash
+python -m autonomous_trading.connectivity --timeout 4 --json connectivity-report.json
+```
+
+It emits a readable report and a new JSON file, tests only already configured
+DNS resolvers, and omits proxy credentials and raw exception text. See
+[FORWARD_TESTING.md](FORWARD_TESTING.md) before sharing reports or using an
+alternate runtime.
+
 ## Project structure
 The implementation is under `src/autonomous_trading/`, with focused tests in
 `tests/`, and synthetic-only research examples in `research_runs/`.

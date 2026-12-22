@@ -358,7 +358,8 @@ def _probe_websocket(venue: Venue, asset: str, timeout: float,
     try:
         connection = websocket.create_connection(url, timeout=timeout,
                                                  http_no_proxy=[host], enable_multithread=True)
-        result["websocket"] = {"status": "connected", "observed_at_utc": _now()}
+        result["websocket"] = {"status": "connected", "observed_at_utc": _now(),
+                               "status_code": connection.getstatus()}
         subscription = _subscription(venue, asset)
         if subscription is None:
             result["subscription"] = {"status": "implicit_path_subscription",
@@ -396,13 +397,24 @@ def _probe_websocket(venue: Venue, asset: str, timeout: float,
     except (OSError, ValueError, TypeError, RuntimeError, http.client.HTTPException,
             websocket.WebSocketException, json.JSONDecodeError) as exc:
         stage = "websocket" if connection is None else (
-            "market_data" if result["subscription"]["status"] == "acknowledged"
+            "market_data" if result["subscription"]["status"] in (
+                "acknowledged", "implicit_path_subscription",
+            )
             else "subscription"
         )
         status_code = getattr(exc, "status_code", None)
-        result[stage] = {"status": "failed", "observed_at_utc": _now(),
-                         "classification": classify_failure(stage, error=exc, status_code=status_code),
-                         "error": str(exc)}
+        if (stage == "market_data" and result["market_data"]["status"] == "validated"
+                and isinstance(exc, (TimeoutError, websocket.WebSocketTimeoutException))):
+            result["observation_end"] = {
+                "status": "timeout", "observed_at_utc": _now(),
+                "classification": "market_data_timeout",
+            }
+        else:
+            result[stage] = {"status": "failed", "observed_at_utc": _now(),
+                             "classification": classify_failure(stage, error=exc, status_code=status_code),
+                             "error": str(exc)}
+            if status_code is not None:
+                result[stage]["status_code"] = status_code
     finally:
         if connection is not None:
             connection.close()

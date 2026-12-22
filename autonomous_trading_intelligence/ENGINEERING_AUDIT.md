@@ -72,6 +72,21 @@ market payloads were not attempted; no market samples or provider comparisons
 were produced. This diagnoses the resolver path in this environment, not
 provider health, exchange downtime or a geographic restriction.
 
+At 04:55 UTC on the same day, direct DNS A queries to the single configured
+resolver returned `REFUSED` for the exchange hosts above, `www.python.org` and
+`example.com`, but `NOERROR` for `www.github.com`. Direct verified TLS to the
+GitHub control succeeded and returned HTTP 301. This establishes refusal by
+the configured resolver path, not who operates it or why it refuses those
+names. No independent external resolver was queried: bypassing configured
+security controls is out of scope. `/etc/nsswitch.conf` used `files dns`;
+`resolvectl` could not contact a system bus. Standard HTTP proxy variables
+were unset while nonstandard proxy-related and CA-override variables were
+present; their values were not recorded. Python's SSL context had certificate
+and hostname verification enabled. Available interface/route and cgroup
+indicators did not reveal an authoritative outbound policy. The portable
+`python -m autonomous_trading.connectivity` command records these distinctions
+without starting the trading engine or printing raw environment values.
+
 ## Findings, severity-ranked
 
 ### Critical — no evidence supports live operation or strategy profitability

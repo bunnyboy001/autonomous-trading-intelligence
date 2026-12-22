@@ -1,5 +1,75 @@
 # Historical backtesting and live-data forward paper testing
 
+## Portable connectivity diagnosis
+
+On an already available Python 3.11+ environment, install this project from
+the repository and run the standalone diagnostic without starting the paper
+engine:
+
+```bash
+python -m pip install -e .
+python -m autonomous_trading.connectivity --timeout 4 --json connectivity-report.json
+```
+
+The command refuses to overwrite an existing report. It prints a readable
+report and writes machine-readable JSON; use `--json -` to print JSON to
+stdout and the readable report to stderr. Exit 2 means at least one tested
+market endpoint did not return validated data, not necessarily that every
+provider failed. The timeout is per stage, not a whole-command deadline.
+It tests the configured Binance, Bybit, Kraken and Coinbase public REST and
+WebSocket endpoints, configured Binance and Bybit REST fallbacks, the existing
+Binance port 9443 stream, Gate.io REST, and ordinary HTTPS control sites.
+WebSocket and REST stages are separate: `not_attempted` is not a failure
+observation. Binance's stream path is an implicit subscription. Some
+WebSocket payloads are **forming** candles; only a validated event explicitly
+marked complete is evidence of a completed candle. Coinbase Advanced Trade
+candles use five-minute buckets. A successful handshake is not evidence that
+market data was received.
+
+The command uses direct connections, never changes DNS, does not attempt to
+bypass configured security controls and uses no private credentials. It inspects only the count of
+configured DNS resolvers and presence of proxy/CA overrides, never their
+values. It also queries up to three nameservers already configured in
+`/etc/resolv.conf` for A records; it does not query independent external
+resolvers. The JSON omits raw exception text and subscription responses.
+Review the report before sharing: resolved IP addresses, public URLs and
+timestamps may still be sensitive in some environments. This tool performs no
+paper orders, replay, restart or reconnect demonstration.
+
+At 2026-12-22 04:55 UTC, the configured resolver returned DNS `REFUSED` for
+the A records of `data-api.binance.vision`, `data-stream.binance.vision`,
+`api.bybit.com`, `api.kraken.com` and `api.exchange.coinbase.com`, as well as
+the control domains `www.python.org` and `example.com`. It returned `NOERROR`
+for `www.github.com`; direct TCP and verified TLS succeeded there and HTTP
+returned 301. OS resolution for the exchange hosts failed before TCP, TLS,
+HTTP, WebSocket or subscription stages. This shows a resolver-path refusal,
+not whether the policy is intentional, who controls it, whether independent
+resolvers behave the same, or whether the exchanges impose geographic
+restrictions. Standard HTTP proxy variables were unset, nonstandard
+proxy-related variables and CA overrides existed, and Python's TLS context
+required certificate and hostname verification. Their values were not
+inspected or recorded. No genuine market candle or forward decision was
+received.
+
+## Zero-cost runtime candidates
+
+| Environment | Connectivity and WebSockets | Persistence and budget |
+|---|---|---|
+| Current runtime | Exchange DNS refused; no WebSocket connection verified. | Available now, but no guarantee of long-running persistence. |
+| Existing user-owned machine | Python WebSockets are technically possible; its network must pass the diagnostic. | Can persist SQLite locally while powered and backed up; electricity/network may have costs. No separate machine is available in this session. |
+| GitHub Codespaces | Exchange access and outbound WebSockets are unverified here. | Personal accounts may have included compute/storage; remaining allowance and zero-overage settings are unverified. Default idle timeout is 30 minutes and stopped environments can be deleted. Do not start one without confirming budget. |
+| Google Colab free | Python networking is supported, but exchange access and WebSockets are unverified. | A temporary runtime, at most 12 hours subject to availability, idle and usage limits. VM disk is ephemeral; Drive requires explicit permission and is not a reliable live SQLite store. Not a 24/7 service. |
+| Render free web service | Exchange outbound connectivity is unverified; WebSocket server support is not proof of exchange access. | Spins down after inactivity and loses local files on spin-down/restart; free services have no persistent disk. Unsuitable for this SQLite runtime as-is. |
+
+No new resources or billing settings were created. Codespaces' included usage
+and limits are documented by [GitHub](https://docs.github.com/en/billing/concepts/product-billing/github-codespaces)
+and its [idle timeout](https://docs.github.com/en/codespaces/setting-your-user-preferences/setting-your-timeout-period-for-github-codespaces);
+[Colab's FAQ](https://research.google.com/colaboratory/faq.html) describes its
+runtime and Drive limits; [Render](https://render.com/docs/free) documents its
+free service limits. These documents do not prove any exchange endpoint is
+reachable from those environments. No runtime was demonstrated to receive
+genuine data during this investigation.
+
 ## Data sources
 
 Run the read-only direct-network diagnostic before attempting a live-data run:

@@ -3,9 +3,10 @@ import json
 import socket
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+import websocket
 
 from autonomous_trading.market_data import Candle
 from autonomous_trading.providers import MarketDataError
@@ -159,6 +160,31 @@ def test_direct_rest_and_websocket_dns_failures_do_not_claim_later_stages():
     assert stream["dns"]["status"] == "failed"
     assert all(stream[name]["status"] == "not_attempted"
                for name in ("tcp", "tls", "websocket", "subscription", "market_data"))
+
+
+def test_implicit_stream_timeout_preserves_validated_forming_event():
+    venue = VENUES[0]
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+    connection = MagicMock()
+    connection.getstatus.return_value = 101
+    connection.recv_data.side_effect = [
+        (websocket.ABNF.OPCODE_TEXT, b'{}'), websocket.WebSocketTimeoutException("timed out"),
+    ]
+    candle = Candle(datetime.now(timezone.utc), 100, 103, 99, 101, 10)
+    with patch("autonomous_trading.provider_diagnostics._resolve", return_value=addresses), \
+            patch("autonomous_trading.provider_diagnostics.socket.socket"), \
+            patch("autonomous_trading.provider_diagnostics.ssl.create_default_context"), \
+            patch("autonomous_trading.provider_diagnostics.websocket.create_connection",
+                  return_value=connection), \
+            patch("autonomous_trading.provider_diagnostics._ws_payload_symbol",
+                  return_value=("validated", candle, False)):
+        result = _probe_websocket(venue, "BTC", 1)
+    assert result["websocket"]["status_code"] == 101
+    assert result["subscription"]["status"] == "implicit_path_subscription"
+    assert result["market_data"]["status"] == "validated"
+    assert result["market_data"]["complete"] is False
+    assert result["observation_end"]["status"] == "timeout"
+    connection.close.assert_called_once()
 
 
 def test_dns_results_are_cached_per_host_during_diagnostic():
