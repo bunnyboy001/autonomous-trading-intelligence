@@ -61,7 +61,7 @@ def test_rejects_mixed_intervals(spec):
         bars[-1].mid, 10, 0.2, 0.2
     )
     with pytest.raises(ValueError, match="one interval"):
-        run_exness_quote_backtest(bars, spec=spec)
+        run_exness_quote_backtest(bars, spec=spec, account_constraints=account())
 
 
 def test_rejects_invalid_strategy_configuration():
