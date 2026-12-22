@@ -12,6 +12,7 @@ from datetime import datetime
 from math import isfinite
 
 from .exness_execution_costs import ExnessExecutionSpec
+from .exness_account_constraints import ExnessAccountConstraints
 from .exness_quote_candles import ExnessQuoteCandle
 from .features import build_features
 from .market_data import Candle
@@ -89,14 +90,15 @@ def run_exness_quote_backtest(
     candles: tuple[ExnessQuoteCandle, ...] | list[ExnessQuoteCandle],
     *,
     spec: ExnessExecutionSpec,
+    account_constraints: ExnessAccountConstraints,
     config: ExnessQuoteBacktestConfig = ExnessQuoteBacktestConfig(),
 ) -> ExnessQuoteBacktestResult:
     """Run a single-position XAUUSD backtest on ordered bid/ask quote candles.
 
-    Volume is continuous research sizing only: no broker min/step/max lot or
-    margin constraints are assumed. Swap nights use UTC calendar-date changes,
-    a deliberately simplified approximation that must not be interpreted as
-    Exness rollover accounting.
+    Lot sizing is rounded to caller-supplied broker volume constraints and
+    checked against an effective leverage-based margin estimate. Swap is
+    charged at configured local rollover crossings, including the configured
+    triple-swap weekday. All account settings must be independently verified.
     """
     if len(candles) < 60:
         raise ValueError("At least 60 quote candles are required")
@@ -139,10 +141,12 @@ def run_exness_quote_backtest(
         direction = 1 if p["side"] is Side.LONG else -1
         gross = direction * (exit_fill - p["entry_fill"]) * p["lots"] * spec.contract_size_oz_per_lot
         commission = 2 * spec.commission_usd_per_lot_per_side * p["lots"]
-        nights = max(0, (bar.timestamp.date() - p["entry_time"].date()).days)
         swap_rate = (spec.long_swap_usd_per_lot_per_night
                      if p["side"] is Side.LONG else spec.short_swap_usd_per_lot_per_night)
-        swap = swap_rate * p["lots"] * nights
+        nights, swap = account_constraints.rollover_charges(
+            entry_time=p["entry_time"], exit_time=bar.timestamp,
+            lots=p["lots"], swap_usd_per_lot_per_night=swap_rate,
+        )
         net = gross - commission + swap
         equity += net
         trades.append(ExnessQuoteTrade(
@@ -211,9 +215,14 @@ def run_exness_quote_backtest(
                     + estimated_round_trip_cost_per_lot
                 )
                 budget = equity * config.risk_fraction
-                lots = budget / risk_per_lot if risk_per_lot > 0 else 0
-                if (lots > 0 and isfinite(lots) and stop_quote > 0 and target > 0
-                        and entry_fill > 0):
+                raw_lots = budget / risk_per_lot if risk_per_lot > 0 else 0
+                lots = account_constraints.round_lots_down(raw_lots)
+                required_margin = (account_constraints.required_margin_usd(
+                    price=entry_fill, lots=lots,
+                    contract_size_oz_per_lot=spec.contract_size_oz_per_lot,
+                ) if lots > 0 else float("inf"))
+                if (lots > 0 and isfinite(lots) and required_margin <= equity
+                        and stop_quote > 0 and target > 0 and entry_fill > 0):
                     position = {
                         "side": signal.side, "entry_fill": entry_fill,
                         "stop": stop, "target": target, "lots": lots,
