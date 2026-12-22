@@ -1,5 +1,50 @@
 # Historical backtesting and live-data forward paper testing
 
+## Bounded Colab live observation and paper session
+
+The repository root contains `ATI_Colab_Live_Paper.ipynb`. Run its cells in
+order in an existing free Colab session. It clones or fast-forwards a clean
+checkout, installs the project, warms 100 completed Binance candles per symbol,
+and observes the public Binance and Bybit streams for at least 300 seconds.
+The observation gate requires five matching consecutive completed one-minute
+candle timestamps per provider and symbol, OHLC deviations no greater than
+2%, recent validated exchange timestamps and forming events from both sources.
+Exact duplicate completed events are counted and ignored; gaps, conflicting
+duplicates, stale data, disconnects, queue overflow or malformed messages fail
+the gate. The report includes normalized candle checksums, timestamps, latency,
+source URLs and counts. No reconnect is attempted during this bounded gate:
+a disconnect stops the gate, so repeat it from the start. Report `disconnects`
+is null when the failure type cannot establish whether a disconnect occurred.
+
+After a successful fresh gate, the notebook invokes the existing
+`paper-websocket` runtime with the public market-data-only Binance host on
+port 443. Historical warm-up never opens simulated trades. The durable inbox,
+REST gap recovery, persisted decision/cursor ledger and portfolio risk
+controls remain those of the existing runtime. The notebook requires a new
+gate for each launch; stream health and recovery are then enforced by the
+runtime. Per-candle Binance source and timestamp are recorded in
+`candle_observations`, joinable to `paper_decisions` by symbol, interval and
+timestamp. The gate checks Bybit independently **before** the runtime, not
+continuously during it. Bybit automatic execution failover and live
+cross-provider comparison during paper decisions are not implemented; Kraken
+and Coinbase are not used in this workflow.
+
+The notebook stores the working SQLite database on the temporary Colab VM.
+Drive is not mounted without an explicit user choice. When mounted, an
+explicit final cell uses SQLite's backup API to save a consistent checkpoint;
+an abrupt disconnect can lose all changes since the last checkpoint. A
+restored checkpoint is reconciled by the existing runtime, which refuses to
+reconstruct potential paper fills over gaps with open positions. A checkpoint
+must not be used by concurrent runtimes. Colab may stop at any time and is not
+a persistent 24/7 service.
+
+The user reported that a separate Colab diagnostic received Binance and Bybit
+REST candles and validated forming WebSocket events; its raw evidence is not
+available in this environment. On 2026-12-22 at 05:24 UTC, an attempt to run
+the new gate here failed DNS before receiving any events. Consequently no
+five-candle live session, provider comparison, reconnect, forward paper
+decision or fill has been independently demonstrated for this workflow.
+
 ## Portable connectivity diagnosis
 
 On an already available Python 3.11+ environment, install this project from

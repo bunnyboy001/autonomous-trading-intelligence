@@ -40,6 +40,13 @@ walk-forward, network-diagnostic and live-data paper-only commands. See
 [ENGINEERING_AUDIT.md](ENGINEERING_AUDIT.md) for verified limitations and
 remaining implementation priorities.
 
+For a bounded mobile Colab session, use the repository-root
+`ATI_Colab_Live_Paper.ipynb`. It requires five minutes of validated Binance
+and Bybit completed-candle observations before starting the existing
+Binance paper runtime. Bybit is a preflight comparison, not automatic paper
+failover; Colab is not a permanent runtime. Live results remain unverified
+until the notebook itself records genuine exchange events.
+
 Run the portable public-data diagnostic without starting the trading engine:
 
 ```bash

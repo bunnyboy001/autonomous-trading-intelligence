@@ -19,6 +19,8 @@ from .providers import BinancePublicData, MarketDataError
 
 HOST = "stream.binance.com"
 URL = f"wss://{HOST}:9443/ws"
+MARKET_DATA_HOST = "data-stream.binance.vision"
+MARKET_DATA_URL = f"wss://{MARKET_DATA_HOST}:443/ws"
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
 
 
@@ -68,7 +70,8 @@ class BinanceKlineStream:
     """Bounded, buffered reader; overflow or exhausted reconnects fail closed."""
 
     def __init__(self, symbols=SYMBOLS, *, queue_size=1024, max_attempts=5,
-                 connect=None, clock=None, monotonic=None, jitter=None, store=None):
+                 connect=None, clock=None, monotonic=None, jitter=None, store=None,
+                 market_data_endpoint=False):
         self.symbols = tuple(dict.fromkeys(s.upper() for s in symbols))
         if not self.symbols or any(s not in SYMBOLS for s in self.symbols):
             raise ValueError("WebSocket supports BTCUSDT, ETHUSDT and SOLUSDT only")
@@ -89,6 +92,12 @@ class BinanceKlineStream:
         self.error = "not connected"
         self.thread: threading.Thread | None = None
         self.store = store
+        self.host = MARKET_DATA_HOST if market_data_endpoint else HOST
+        self.url = MARKET_DATA_URL if market_data_endpoint else URL
+        self.observation_provider = (
+            f"Binance public spot WebSocket kline ({self.url})" if market_data_endpoint
+            else "Binance public spot WebSocket kline"
+        )
         self.generation = 0
 
     def start(self) -> None:
@@ -136,7 +145,7 @@ class BinanceKlineStream:
                     self.last_seen.clear()
                     self.error = "connecting or awaiting subscription"
                 connection = self.connect(
-                    URL, timeout=5, http_no_proxy=[HOST], enable_multithread=True
+                    self.url, timeout=5, http_no_proxy=[self.host], enable_multithread=True
                 )
                 connection.settimeout(5)
                 connection.send(json.dumps({
@@ -198,7 +207,7 @@ class BinanceKlineStream:
                     for symbol in self.symbols:
                         self.store.record_health(FeedCycle(
                             symbol, 0, 0, None, self.clock().astimezone(timezone.utc).isoformat(),
-                            False, self.error, "Binance public spot WebSocket kline", state=state,
+                            False, self.error, self.observation_provider, state=state,
                         ))
                 if isinstance(exc, BufferError):
                     break
@@ -224,6 +233,7 @@ class _StreamProvider:
 
     def __init__(self, store: CandleStore, stream: BinanceKlineStream, rest: BinancePublicData):
         self.store, self.stream, self.rest = store, stream, rest
+        self.provider_name = stream.observation_provider
         self.event: KlineEvent | None = None
         self.recovery_state: str | None = None
         self.recovery_error = ""
@@ -444,7 +454,10 @@ class WebSocketCandleCollector(LiveCandleCollector):
             needs_resync = generation and generation != self.synced_generation
             needs_resync = needs_resync or (
                 generation and self.provider.recovery_state is None and any(
-                    not item.healthy and ("gap" in item.message.lower() or "stale" in item.message.lower())
+                    not item.healthy and (
+                        item.state == "STALE" or "gap" in item.message.lower()
+                        or "stale" in item.message.lower()
+                    )
                     for item in result
                 )
             )

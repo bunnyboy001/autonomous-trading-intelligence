@@ -8,7 +8,7 @@ from unittest.mock import patch
 import websocket
 
 from autonomous_trading.binance_stream import (
-    BinanceKlineStream, KlineEvent, WebSocketCandleCollector, parse_kline,
+    BinanceKlineStream, KlineEvent, MARKET_DATA_URL, WebSocketCandleCollector, parse_kline,
 )
 from autonomous_trading.engine import PaperTradingEngine
 from autonomous_trading.live_feed import CandleStore, LiveCandleCollector
@@ -217,6 +217,52 @@ class BinanceStreamTests(unittest.TestCase):
         self.assertEqual([row[0] for row in observations], list(symbols))
         self.assertTrue(all(row[1] == second[1].provider and len(row[2]) == 64
                             for row in observations))
+
+    def test_market_only_endpoint_is_recorded_with_candle(self):
+        self.warmup()
+        stream = BinanceKlineStream(
+            ("BTCUSDT",), clock=self.clock, monotonic=lambda: 10.0,
+            market_data_endpoint=True,
+        )
+        stream.connected = True
+        stream.last_seen = {"BTCUSDT": 10.0}
+        stream.events.put(parse_kline(event(), ("BTCUSDT",), NOW))
+        collector = WebSocketCandleCollector(
+            self.store, stream, self.rest, clock=self.clock, wait_seconds=0
+        )
+        result = collector.collect_once(("BTCUSDT",), limit=100)[0]
+        self.assertTrue(result.healthy)
+        with self.store._connect() as db:
+            provider = db.execute(
+                "SELECT provider FROM candle_observations WHERE symbol='BTCUSDT'"
+            ).fetchone()[0]
+        self.assertIn(MARKET_DATA_URL, provider)
+        self.assertEqual(result.provider, provider)
+
+    def test_market_only_endpoint_is_used_for_stream_connection(self):
+        connection = FakeConnection([{"result": None, "id": 1}])
+        with patch("autonomous_trading.binance_stream.websocket.create_connection",
+                   return_value=connection) as connect:
+            stream = BinanceKlineStream(("BTCUSDT",), max_attempts=1,
+                                        market_data_endpoint=True)
+            stream._run()
+        self.assertEqual(connect.call_args.args[0], MARKET_DATA_URL)
+        self.assertEqual(connect.call_args.kwargs["http_no_proxy"], ["data-stream.binance.vision"])
+        self.assertTrue(connection.closed)
+
+    def test_one_stale_symbol_blocks_all_symbols_for_resynchronization(self):
+        symbols = ("BTCUSDT", "ETHUSDT")
+        self.warmup(symbols)
+        stream = self.ready_stream(symbols)
+        stream.generation = 1
+        stream.last_seen["ETHUSDT"] = -100
+        collector = WebSocketCandleCollector(
+            self.store, stream, self.rest, clock=self.clock, wait_seconds=0
+        )
+        collector.synced_generation = 1
+        result = collector.collect_once(symbols, limit=100)
+        self.assertTrue(all(not cycle.healthy and cycle.state == "RESYNCHRONIZING"
+                            for cycle in result))
 
     def test_duplicates_gaps_stale_and_disconnect_fail_closed(self):
         self.warmup()

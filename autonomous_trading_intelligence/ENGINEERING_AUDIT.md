@@ -160,6 +160,16 @@ without starting the trading engine or printing raw environment values.
   Synthetic tests pass, but DNS failure prevented live validation and failover
   evidence. The paper runtimes are still limited to their Binance/Bybit
   implementations; this provider router is not a forward paper runtime.
+- The dedicated Colab notebook adds a five-minute, Binance/Bybit completed
+  candle observation gate before the existing Binance WebSocket paper runtime.
+  The gate fails closed on gaps, conflicts, stale events, disconnection and
+  overflow; it does not reconnect or perform trading. Bybit comparison is
+  preflight-only and does not provide in-session paper execution fallback.
+  The user reports successful Binance/Bybit forming messages and REST candles
+  in Colab, but raw reports were not available here. This environment's
+  2026-12-22 05:24 UTC observation attempt failed DNS before events. Five
+  genuine completed candles per instrument, runtime forward decisions and
+  safe reconnect behavior have not been independently demonstrated live.
 - The new `diagnose-network` command records per-stage timestamps, DNS
   addresses, transport/TLS/HTTP outcomes and validated completed-candle
   evidence separately. It writes checksummed real samples only after response

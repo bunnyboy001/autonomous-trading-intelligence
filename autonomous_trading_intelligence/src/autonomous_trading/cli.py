@@ -197,6 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
     ws_paper.add_argument("--db", default="data/forward_paper.sqlite")
     ws_paper.add_argument("--cycles", type=int, default=1, help="0 means run continuously")
     ws_paper.add_argument("--max-attempts", type=int, default=5)
+    ws_paper.add_argument("--market-data-endpoint", action="store_true",
+                          help="use Binance's public market-data-only WebSocket host on port 443")
     ws_paper.add_argument("--starting-equity", type=float, default=10_000.0)
     ws_paper.add_argument("--fee-rate", type=float, default=0.001)
     ws_paper.add_argument("--slippage-rate", type=float, default=0.0005)
@@ -270,7 +272,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 raise SystemExit("Validated, reachable REST warm-up with sufficient history is required.")
             rest = runtime.collector.provider
             stream = BinanceKlineStream(
-                args.symbols, max_attempts=args.max_attempts, store=runtime.candle_store
+                args.symbols, max_attempts=args.max_attempts, store=runtime.candle_store,
+                market_data_endpoint=args.market_data_endpoint,
             )
             runtime.collector = WebSocketCandleCollector(runtime.candle_store, stream, rest)
             stream.start()
