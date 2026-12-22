@@ -40,10 +40,12 @@ Slippage remains a research assumption unless independently measured.
 
 ## Important limitations
 
-- Continuous lot sizing is used; broker volume minimum, maximum, step and
-  margin rules are not yet applied.
-- Swap nights are approximated by UTC date changes, not the broker rollover
-  calendar or triple-swap rules.
+- Volume is rounded to caller-supplied minimum, step and maximum lot limits;
+  estimated margin is checked against equity using caller-supplied effective
+  leverage. This is not a full broker margin or stop-out model.
+- Swap is counted at caller-supplied local rollover boundaries, with a
+  configurable triple-swap weekday. Verify timezone, boundary and weekday
+  against the current Exness rollover calendar.
 - Intrabar stop/target ordering is unknowable from OHLC; stop is conservatively
   prioritized when both levels are touched.
 - Stop gaps use the observed opening executable quote, then adverse slippage.
