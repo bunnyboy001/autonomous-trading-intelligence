@@ -114,16 +114,10 @@ def run_exness_quote_backtest(
                   c.average_spread, c.maximum_spread)
         if not all(isfinite(x) for x in values) or min(values[:12]) <= 0:
             raise ValueError("Quote candle prices must be positive and finite")
-        if any(a < b for a, b in (
-            (c.bid.high, max(c.bid.open, c.bid.close, c.bid.low)),
-            (c.ask.high, max(c.ask.open, c.ask.close, c.ask.low)),
-            (c.mid.high, max(c.mid.open, c.mid.close, c.mid.low)),
-        )):
-            raise ValueError("Invalid quote candle OHLC")
-        if c.ask.low < c.bid.low or c.ask.high < c.bid.high:
-            # Ask and bid extrema need not align tick-for-tick; this check is
-            # intentionally not used as a quality assertion.
-            pass
+        for price_bar in (c.bid, c.ask, c.mid):
+            if (price_bar.high < max(price_bar.open, price_bar.close, price_bar.low)
+                    or price_bar.low > min(price_bar.open, price_bar.close, price_bar.high)):
+                raise ValueError("Invalid quote candle OHLC")
         if c.tick_count < 1 or c.average_spread < 0 or c.maximum_spread < c.average_spread:
             raise ValueError("Invalid quote candle spread or tick count")
     if spec.symbol != "XAUUSDm":
