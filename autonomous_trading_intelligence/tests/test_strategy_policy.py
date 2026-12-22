@@ -16,8 +16,13 @@ class RegimeStrategyPolicyTests(unittest.TestCase):
             eligible_strategies_for_regime("transition"), ("mean_reversion",)
         )
 
-    def test_neutral_and_unknown_regimes_fail_closed(self):
-        for label in ("range_or_neutral", "warming_up", "unknown", ""):
+    def test_range_regime_allows_only_range_rejection(self):
+        self.assertEqual(
+            eligible_strategies_for_regime("range_or_neutral"), ("range_rejection",)
+        )
+
+    def test_unknown_regimes_fail_closed(self):
+        for label in ("warming_up", "unknown", ""):
             with self.subTest(label=label):
                 self.assertEqual(eligible_strategies_for_regime(label), ())
 
