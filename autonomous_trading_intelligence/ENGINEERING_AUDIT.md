@@ -225,13 +225,16 @@ without starting the trading engine or printing raw environment values.
 
 ### Medium — automation and maintenance
 
-- `.github/workflows/python-ci.yml` runs tests and syntax checks on pushes,
-  pull requests, and manual dispatch, but the job is disabled with
-  `if: ${{ false }}` because zero-overage billing could not be verified. Do not
-  enable it until the owner confirms the account spending/budget controls.
+- On 2026-12-22, the minimal GitHub Actions Python CI workflow was enabled
+  on the main branch. It runs on pushes, pull requests and manual dispatch,
+  installs the package and pytest on Python 3.11, compiles the package, and
+  runs the full test suite. The workflow has read-only repository permissions,
+  a 10-minute job timeout, and no artifact upload step to avoid unnecessary
+  storage use. The first post-enable run completed successfully; this verifies
+  that run only, not future Actions billing or account-level spending controls.
 - Formatting, linting, and static typing are not configured as required checks.
-- CI artifact paths currently reference synthetic reports; they must remain
-  labelled as synthetic and must not imply actual research or trading results.
+- CI executes software checks only. It does not fetch live market data, run
+  continuous paper trading, or establish strategy profitability.
 
 ### Medium — historical data persistence
 
