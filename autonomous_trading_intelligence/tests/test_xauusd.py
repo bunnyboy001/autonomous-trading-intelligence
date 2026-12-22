@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import pytest
 
@@ -65,10 +65,10 @@ def test_pnl_uses_broker_tick_value_and_lot_size():
 
 def test_stop_sizing_rounds_down_to_volume_step():
     item = spec(tick_size=0.10, tick_value_per_lot=10.0)
-    # $100 stop risk budget, $5 per lot risk => 20 lots.
+    # $100 stop risk budget, $50 per lot risk => 2 lots.
     assert item.lots_for_stop_risk(
         risk_budget_usd=100, entry=2000, stop=1999.5
-    ) == pytest.approx(20.0)
+    ) == pytest.approx(2.0)
 
 
 def test_stop_sizing_returns_zero_if_minimum_lot_exceeds_budget():
