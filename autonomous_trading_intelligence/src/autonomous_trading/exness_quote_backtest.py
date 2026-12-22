@@ -17,7 +17,7 @@ from .exness_quote_candles import ExnessQuoteCandle
 from .features import build_features
 from .market_data import Candle
 from .models import Side
-from .strategies import mean_reversion, trend_breakout
+from .strategies import mean_reversion, range_rejection, trend_breakout
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ class ExnessQuoteBacktestConfig:
             raise ValueError("Invalid signal thresholds")
         if self.stop_atr_multiplier <= 0 or self.reward_risk <= 0:
             raise ValueError("Stop and reward/risk settings must be positive")
-        if self.strategy not in {"trend_breakout", "mean_reversion"}:
+        if self.strategy not in {"trend_breakout", "mean_reversion", "range_rejection"}:
             raise ValueError("Unsupported strategy")
 
 
@@ -189,8 +189,14 @@ def run_exness_quote_backtest(
                     stop_atr_multiplier=config.stop_atr_multiplier,
                     reward_risk=config.reward_risk,
                 )
-            else:
+            elif config.strategy == "mean_reversion":
                 signal = mean_reversion(
+                    row, minimum_score=config.minimum_score,
+                    stop_atr_multiplier=config.stop_atr_multiplier,
+                    reward_risk=config.reward_risk,
+                )
+            else:
+                signal = range_rejection(
                     row, minimum_score=config.minimum_score,
                     stop_atr_multiplier=config.stop_atr_multiplier,
                     reward_risk=config.reward_risk,
