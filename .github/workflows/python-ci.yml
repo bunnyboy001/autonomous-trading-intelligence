@@ -10,8 +10,6 @@ permissions:
 
 jobs:
   test:
-    # Disabled until the repository owner verifies a zero-overage Actions budget.
-    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -27,19 +25,4 @@ jobs:
       - name: Check Python syntax
         run: python -m compileall -q src tests
       - name: Run complete test suite
-        run: python -m pytest -ra --junitxml=pytest-results.xml
-      - name: Upload test and synthetic research reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-and-synthetic-research-reports
-          path: |
-            autonomous_trading_intelligence/pytest-results.xml
-            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/README.md
-            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/backtest.json
-            autonomous_trading_intelligence/research_runs/synthetic_smoke_2026-12-21/validation.json
-            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/README.md
-            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/backtest.json
-            autonomous_trading_intelligence/research_runs/synthetic_event_order_2026-12-21/validation.json
-          if-no-files-found: warn
-          retention-days: 7
+        run: python -m pytest -ra
