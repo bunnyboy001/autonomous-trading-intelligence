@@ -643,6 +643,11 @@ Concurrent local runners are rejected. Live orders remain impossible through
 this codebase. Passing software tests does not establish live connectivity or
 strategy performance.
 
+The Binance WebSocket runner journals closed events and uses REST
+resynchronization after reconnects or gaps. Catch-up candles are recorded as
+historical skips, not live trades; missing intervals with open paper positions
+require operator review. See `FORWARD_TESTING.md` for limits and recovery steps.
+
 The paper engine latches its daily-loss gate on realized or marked losses. If a
 position spans a UTC day change, new entries are blocked for that day because
 the engine cannot establish a reliable midnight equity baseline.

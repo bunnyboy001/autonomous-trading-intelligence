@@ -103,6 +103,9 @@ class PaperMarketRuntime:
         return (ceil(units - 1e-12) if upward else floor(units + 1e-12)) * tick_size
 
     def run_once(self) -> RuntimeCycle:
+        prepare = getattr(self.collector, "prepare", None)
+        if callable(prepare):
+            prepare(self)
         feed = self.collector.collect_once(self.symbols, self.interval, limit=min(self.history_limit, 1000))
         by_symbol = {item.symbol: item for item in feed}
         results: list[RuntimeSymbolResult] = []
@@ -215,6 +218,8 @@ class PaperMarketRuntime:
                     message = "portfolio_feed_unhealthy; new paper risk blocked"
                 elif not all_symbols_ready:
                     message = "portfolio_data_not_ready; new paper risk blocked"
+                elif callable(getattr(self.collector, "risk_ready", None)) and not self.collector.risk_ready(self.symbols):
+                    message = "portfolio_stream_backlog_or_unhealthy; new paper risk blocked"
                 elif self.spot_long_only and prior_idea.side.value != "long":
                     message = "short_signal_skipped; spot paper mode is long-only"
                 else:
@@ -237,6 +242,8 @@ class PaperMarketRuntime:
                             valid = 0 < target < entry < stop
                         if not valid:
                             message = "signal_invalidated_at_live_ticker; no paper order"
+                        elif callable(getattr(self.collector, "risk_ready", None)) and not self.collector.risk_ready(self.symbols):
+                            message = "portfolio_stream_backlog_or_unhealthy; new paper risk blocked"
                         else:
                             idea = TradeIdea(
                                 symbol=symbol, side=prior_idea.side, entry=entry,

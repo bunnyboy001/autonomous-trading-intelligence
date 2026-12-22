@@ -44,22 +44,45 @@ acknowledged subscription with a validated event was observed. The REST
 diagnostic tests `data-api.binance.vision` separately. A DNS failure does not
 prove an exchange-wide outage or geographic restriction.
 
-The paper runner resolves public spot filters and fetches at least 80 fresh,
-contiguous completed 1-minute candles per symbol over REST **before** starting
-the stream. A failed warm-up aborts startup. Each WebSocket message is checked
+The paper runner resolves public spot filters and loads at least 80 validated,
+contiguous completed 1-minute candles per symbol before starting the stream.
+New histories require a reachable REST warm-up; existing cursors and pending
+events are reconciled after connection. Each WebSocket message is checked
 for symbol, interval, timestamps, freshness, OHLCV and Binance's `k.x` closed
 flag. Forming candles never enter the decision queue. Completed candles are
-buffered in a bounded thread-safe queue and processed one at a time through the
-existing collector and paper engine. Server pings are answered by the WebSocket
+committed to the checksummed SQLite `stream_events` inbox before entering the
+bounded thread-safe queue. A received message is accepted only after that
+commit; events the process never received must be recovered from REST. The
+paper cursor and decisions are committed together in the existing ledger.
+On restart the inbox is read using that cursor; it is not acknowledged merely
+by removing an in-memory queue item. Server pings are answered by the WebSocket
 library; the client also sends pings. A stale symbol, disconnect, invalid
 message, conflicting duplicate, gap or queue overflow blocks new risk.
 Reconnect attempts are bounded over the lifetime of the process (default 5,
-configurable from 1 to 10)
-with exponential backoff and jitter; exhausted attempts or queue overflow
-require an operator restart. Gaps and unsafe restart cursors require operator
-review and are not silently backfilled or replayed as forward decisions. The
-queue is in memory; events not processed before a crash are not recoverable
-from it. Cursor gaps after restart therefore halt processing.
+configurable from 1 to 10) with exponential backoff and jitter. Queue overflow
+stops the stream, but the event that overflowed is already journaled.
+
+After an acknowledged connection, reconnect or detected gap, the runner uses
+public REST to compare the cursor candle and recover every subsequent completed
+minute up to the latest closed candle. It validates exact timestamps, OHLCV,
+continuity and agreement with existing candles and journal entries; the REST
+symbol is request-bound because klines omit symbol metadata. Recovery advances
+the cursor with explicit `historical_resynchronization` skipped records, never
+strategy decisions or simulated historical entries. All instruments are
+blocked from decisions during an incomplete recovery. Feed-health rows expose
+`CONNECTING`, `HEALTHY`, `STALE`, `DISCONNECTED`, `RESYNCHRONIZING` and
+`DEGRADED` states. Recovery retries are capped at five per connection with
+bounded exponential backoff; restart or reconnect is required after exhaustion.
+The WebSocket reader has its own separate bounded reconnect limit.
+
+Recovery refuses more than 998 missing intervals, inconsistent histories,
+unreconciled orders, and missing intervals while **any paper position is
+open**. It cannot safely infer what an unobserved paper stop or target would
+have filled at; operator review is required rather than fabricating a fill or
+resuming trading. Recovery makes progress durable per candle, so an interrupted
+run can resume without duplicating skipped records. The SQLite inbox is
+currently retained indefinitely; monitor available disk space and back up the
+database, including its WAL files. A write failure stops or degrades the feed.
 
 Per-cycle feed health retains the transport and a checksum of the normalized
 batch. The `candle_observations` SQLite table additionally records the
@@ -72,17 +95,19 @@ Ticker prices and instrument filters still require live Binance REST responses.
 Ticker refreshes use the existing synchronous REST retry path and can delay
 paper processing during an outage; the queue does not provide hard-real-time
 execution or guaranteed stop fills.
-There is no automatic REST fallback or claim that switching transports bypasses
+REST resynchronization is not an automatic live-feed fallback and cannot bypass
 DNS/network restrictions. The existing `paper-run --provider binance` command
 is a manual REST-only alternative **only if** its public endpoints actually
 respond and its feed-health checks pass. Neither command uses credentials or
 real orders. Run the synthetic tests with `python -m pytest -q`; passing tests
 does not prove connectivity, forward decisions or performance.
 
-On 2026-12-22 at 03:15 UTC the WebSocket diagnostic failed DNS for
+On 2026-12-22 at 04:07 UTC the WebSocket diagnostic failed DNS for
 `stream.binance.com`; TCP, TLS, handshake and subscription were not attempted.
-The direct REST diagnostic also failed DNS for `data-api.binance.vision`. No
-genuine market event or forward paper decision was verified in that probe.
+Direct REST probes also failed DNS for `data-api.binance.vision`,
+`api.binance.com`, `api1.binance.com` and `api2.binance.com`; TCP, TLS and
+HTTP were not attempted for them. No genuine market event or forward paper
+decision was verified in those probes.
 
 The Binance adapter is read-only. It tries these public REST hosts in order
 with at most two attempts per host for transient network, rate-limit and server
@@ -239,13 +264,16 @@ python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
 - Spot mode is long-only; short candidates are skipped because spot inventory does not create a short-selling facility.
 - Signals use the latest completed candle. Paper entry uses a subsequent ticker-price snapshot, not the historical candle open.
 - On the first healthy cycle the runner records a cursor and waits for a newly completed candle; it does not trade on startup history. A missing live ticker prevents an entry.
-- If more than one candle has elapsed since the cursor, processing halts for that symbol without advancing the cursor. This requires operator review; missed position exits are not reconstructed automatically.
+- In the REST-only `paper-run`, if more than one candle has elapsed since the
+  cursor, processing halts for that symbol without advancing the cursor. The
+  WebSocket runner instead uses the resynchronization procedure described
+  above; neither runner reconstructs missed position exits automatically.
 - The daily-loss gate latches on either realized loss or marked-equity loss and blocks further entries for the UTC day. Risk sizing uses the lower of realized and marked equity. Missing or stale marks also block new entries.
 - If an open position spans a UTC day change, no reliable midnight equity baseline exists; new entries are blocked for that day, even if the position closes. This conservative lockout is persisted and survives process restarts.
 - The OHLC bar in which an order was opened is skipped for stop/target evaluation because OHLC cannot establish whether the extreme occurred before or after the simulated fill.
 - Completed-candle processing cursors persist in SQLite to prevent duplicate decisions after a restart.
 - The SQLite file stores feed health, candles, runtime cursors, idempotent decision records, paper trade lifecycle records and a checksummed engine/risk snapshot. Each final candle checkpoint atomically commits the order ledger, engine snapshot, decision and cursor. A new order and its snapshot are also persisted immediately before that checkpoint; if interrupted in between, recovery restores the open order and old cursor, and idempotency prevents a duplicate. Startup reconciles account equity and daily realized P&L against the order ledger and refuses configuration mismatches, orphaned history or corrupt state.
-- The collector checks candle completion, UTC interval alignment, OHLCV values and contiguous timestamps, including the boundary with stored candles. It rejects revised completed candles and records an unhealthy feed rather than silently accepting a gap or conflicting history; resolving such cases requires operator review.
+- The collector checks candle completion, UTC interval alignment, OHLCV values and contiguous timestamps, including the boundary with stored candles. Conflicting histories require operator review; the WebSocket runner attempts the bounded gap recovery described above.
 - Restart recovery restores open orders, account balance, daily-loss baseline/lock, realized daily P&L and drawdown peak/lock. Persisted marks are never trusted after restart; open positions require fresh live ticker marks before new risk is allowed. Existing order history without a valid matching engine snapshot fails closed.
 - A SQLite process lock prevents concurrent local paper runners. A lock from another host cannot be safely reclaimed automatically and requires operator investigation.
 - No real orders are submitted. This is a paper-only forward research process.

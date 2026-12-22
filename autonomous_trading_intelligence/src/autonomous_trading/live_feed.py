@@ -9,7 +9,7 @@ import json
 import hashlib
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
@@ -59,6 +59,7 @@ class FeedCycle:
     message: str
     provider: str = "unknown"
     data_sha256: str | None = None
+    state: str | None = None
 
 
 class CandleStore:
@@ -91,6 +92,8 @@ class CandleStore:
                 )
             if "data_sha256" not in health_columns:
                 db.execute("ALTER TABLE feed_health ADD COLUMN data_sha256 TEXT")
+            if "state" not in health_columns:
+                db.execute("ALTER TABLE feed_health ADD COLUMN state TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS runtime_state (
                 symbol TEXT NOT NULL, interval TEXT NOT NULL,
                 last_processed_timestamp TEXT NOT NULL,
@@ -104,6 +107,11 @@ class CandleStore:
                 symbol TEXT NOT NULL, interval TEXT NOT NULL, timestamp TEXT NOT NULL,
                 provider TEXT NOT NULL, data_sha256 TEXT NOT NULL, observed_at_utc TEXT NOT NULL,
                 PRIMARY KEY(symbol, interval, timestamp, provider)
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS stream_events (
+                symbol TEXT NOT NULL, interval TEXT NOT NULL, timestamp TEXT NOT NULL,
+                payload TEXT NOT NULL, sha256 TEXT NOT NULL, received_at_utc TEXT NOT NULL,
+                PRIMARY KEY(symbol, interval, timestamp)
             )""")
             db.execute("""INSERT OR IGNORE INTO candle_sources(symbol, interval, provider)
                 SELECT DISTINCT symbol, interval, 'Binance public spot REST API' FROM candles""")
@@ -131,11 +139,11 @@ class CandleStore:
     def record_health(self, cycle: FeedCycle) -> None:
         with self._connect() as db:
             db.execute("""INSERT INTO feed_health
-                (symbol, observed_at_utc, healthy, fetched, inserted, latest_candle_utc, message, provider, data_sha256)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
+                (symbol, observed_at_utc, healthy, fetched, inserted, latest_candle_utc, message, provider, data_sha256, state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                 cycle.symbol, cycle.observed_at_utc, int(cycle.healthy), cycle.fetched,
                 cycle.inserted, cycle.latest_candle_utc, cycle.message, cycle.provider,
-                cycle.data_sha256,
+                cycle.data_sha256, cycle.state or ("HEALTHY" if cycle.healthy else "DEGRADED"),
             ))
 
     def ensure_source(self, symbol: str, interval: str, provider: str) -> None:
@@ -178,6 +186,83 @@ class CandleStore:
                 (symbol.upper(), interval, timestamp, provider)).fetchone()
             if stored is None or stored[0] != digest:
                 raise MarketDataError("Conflicting candle observation checksum")
+
+    @staticmethod
+    def stream_event_digest(symbol: str, timestamp: str, payload: str) -> str:
+        identity = json.dumps([symbol.upper(), "1m", timestamp, payload],
+                              separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(identity.encode()).hexdigest()
+
+    def persist_stream_event(self, symbol: str, candle: Candle, observed: datetime) -> None:
+        """Durably journal a validated closed event before acknowledging it in memory."""
+        timestamp = candle.timestamp.astimezone(timezone.utc).isoformat()
+        payload = json.dumps([candle.open, candle.high, candle.low, candle.close, candle.volume],
+                             separators=(",", ":"), allow_nan=False)
+        digest = self.stream_event_digest(symbol, timestamp, payload)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stored_candle = db.execute("""SELECT open, high, low, close, volume FROM candles
+                WHERE symbol=? AND interval='1m' AND timestamp=?""",
+                (symbol.upper(), timestamp)).fetchone()
+            if stored_candle is not None and tuple(stored_candle) != (
+                candle.open, candle.high, candle.low, candle.close, candle.volume
+            ):
+                raise MarketDataError("WebSocket event conflicts with stored candle")
+            db.execute("""INSERT OR IGNORE INTO stream_events
+                (symbol, interval, timestamp, payload, sha256, received_at_utc)
+                VALUES (?, '1m', ?, ?, ?, ?)""",
+                (symbol.upper(), timestamp, payload, digest,
+                 observed.astimezone(timezone.utc).isoformat()))
+            row = db.execute("""SELECT payload, sha256 FROM stream_events
+                WHERE symbol=? AND interval='1m' AND timestamp=?""",
+                (symbol.upper(), timestamp)).fetchone()
+            if row != (payload, digest):
+                raise MarketDataError("Conflicting durable WebSocket event")
+
+    def store_recovered_candle(self, symbol: str, candle: Candle) -> None:
+        """Atomically compare the journal and stored candle before recovery insertion."""
+        timestamp = candle.timestamp.astimezone(timezone.utc).isoformat()
+        values = (candle.open, candle.high, candle.low, candle.close, candle.volume)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("""SELECT open, high, low, close, volume FROM candles
+                WHERE symbol=? AND interval='1m' AND timestamp=?""",
+                (symbol.upper(), timestamp)).fetchone()
+            if existing is not None and tuple(existing) != values:
+                raise MarketDataError("Recovered candle conflicts with stored candle")
+            event = db.execute("""SELECT payload, sha256 FROM stream_events
+                WHERE symbol=? AND interval='1m' AND timestamp=?""",
+                (symbol.upper(), timestamp)).fetchone()
+            if event is not None:
+                payload, digest = event
+                if self.stream_event_digest(symbol, timestamp, payload) != digest or tuple(json.loads(payload)) != values:
+                    raise MarketDataError("Recovered candle conflicts with durable WebSocket event")
+            db.execute("""INSERT OR IGNORE INTO candles
+                (symbol, interval, timestamp, open, high, low, close, volume)
+                VALUES (?, '1m', ?, ?, ?, ?, ?, ?)""",
+                (symbol.upper(), timestamp, *values))
+
+    def pending_stream_events(self, symbols: Iterable[str]) -> tuple[tuple[str, Candle], ...]:
+        """Read journal entries beyond the transactionally persisted paper cursor."""
+        output = []
+        with self._connect() as db:
+            for symbol in symbols:
+                rows = db.execute("""SELECT e.timestamp, e.payload, e.sha256
+                    FROM stream_events e LEFT JOIN runtime_state r
+                    ON e.symbol=r.symbol AND e.interval=r.interval
+                    WHERE e.symbol=? AND e.interval='1m'
+                    AND (r.last_processed_timestamp IS NULL OR e.timestamp > r.last_processed_timestamp)
+                    ORDER BY e.timestamp LIMIT 1""", (symbol.upper(),)).fetchall()
+                for timestamp, payload, digest in rows:
+                    if self.stream_event_digest(symbol, timestamp, payload) != digest:
+                        raise MarketDataError("Durable WebSocket event checksum mismatch")
+                    try:
+                        values = json.loads(payload)
+                        candle = Candle(datetime.fromisoformat(timestamp), *values)
+                    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                        raise MarketDataError("Malformed durable WebSocket event") from exc
+                    output.append((symbol.upper(), candle))
+        return tuple(sorted(output, key=lambda row: (row[1].timestamp, row[0])))
 
 
     def get_runtime_cursor(self, symbol: str, interval: str) -> datetime | None:
@@ -283,6 +368,14 @@ class LiveCandleCollector:
                                   observed.isoformat(), False,
                                   f"{type(exc).__name__}: {exc}", provider_name,
                                   data_sha256)
+            state_getter = getattr(self.provider, "feed_state", None)
+            if callable(state_getter):
+                state = state_getter(symbol)
+                if cycle.healthy and state != "HEALTHY":
+                    cycle = replace(cycle, healthy=False, message=f"Feed state is {state}")
+                elif not cycle.healthy and state == "HEALTHY":
+                    state = "DEGRADED"
+                cycle = replace(cycle, state=state)
             self.store.record_health(cycle)
             output.append(cycle)
         return tuple(output)

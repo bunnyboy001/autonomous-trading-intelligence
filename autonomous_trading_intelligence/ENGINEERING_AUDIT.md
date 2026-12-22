@@ -105,12 +105,14 @@ availability elsewhere; proxy paths were not tested by this diagnostic.
 
 ### High — feed reliability is not production-ready
 
-- Binance's 1-minute public WebSocket can now feed the existing paper runtime
-  after validated REST warm-up. Closed events use a bounded queue and
-  per-observation source/checksum records; forming, stale, gapped or
-  inconsistent data fails closed. Reconnects are bounded and gaps still require
-  operator intervention. Socket and REST-ticker availability remain separate.
-  At 03:15 UTC on 2026-12-22, DNS failed for `stream.binance.com`; no socket
+- Binance's 1-minute public WebSocket journals validated closed events before
+  enqueueing them and reconciles cursor gaps with REST after reconnect. Recovered
+  candles are recorded as skipped historical data, not live strategy decisions.
+  Recovery refuses unresolved ledger conflicts, gaps over 998 minutes and
+  gaps while any paper position is open; operator review is required. Retry
+  counts are bounded and inbox retention is currently unbounded. Socket and
+  REST-ticker availability remain separate. At 04:07 UTC on 2026-12-22, DNS
+  failed for `stream.binance.com` and all four configured Binance REST hosts; no socket
   handshake, subscription, real candle or stream-driven paper decision was
   verified. The implementation and restart tests use synthetic messages.
 - The Binance and independent Bybit adapters validate completed public spot
@@ -120,8 +122,8 @@ availability elsewhere; proxy paths were not tested by this diagnostic.
   and feed-health records retain provider provenance and SHA-256 checksums.
   Per-source candle series are isolated to prevent accidental cross-provider
   mixing. These implementations are mock-tested only because market hosts
-  still fail DNS here. Persisted per-host diagnostic evidence and automatic
-  gap recovery remain incomplete.
+  still fail DNS here. Persisted per-host diagnostic evidence and generic
+  non-WebSocket gap recovery remain incomplete.
 - The new `diagnose-network` command records per-stage timestamps, DNS
   addresses, transport/TLS/HTTP outcomes and validated completed-candle
   evidence separately. It writes checksummed real samples only after response
@@ -130,8 +132,8 @@ availability elsewhere; proxy paths were not tested by this diagnostic.
   and `maxOrderQty` fields. It now uses documented spot `basePrecision`,
   `maxMarketOrderQty` and `minOrderAmt`; sizing rejects orders below the
   minimum amount. Public endpoint behavior remains unverified here.
-- The collector validates timestamps, OHLCV, continuity, stored-history gaps,
-  and revisions. It fails closed rather than autonomously repairing gaps.
+- The REST-only collector validates timestamps, OHLCV, continuity, stored-history
+  gaps, and revisions, and fails closed rather than repairing gaps.
 - Gold and equity-index data sources and specifications are not implemented;
   crypto must not be used as their substitute.
 

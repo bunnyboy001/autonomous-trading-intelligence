@@ -58,12 +58,19 @@ class ProviderTests(unittest.TestCase):
 
     def test_fetch_klines_excludes_forming_candle(self):
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        closed = [now_ms - 120_000, "100", "105", "99", "103", "12", now_ms - 60_000]
-        forming = [now_ms - 30_000, "103", "108", "101", "106", "15", now_ms + 30_000]
+        start = (now_ms // 60_000) * 60_000
+        closed = [start - 60_000, "100", "105", "99", "103", "12", start - 1]
+        forming = [start, "103", "108", "101", "106", "15", start + 59_999]
         with patch.object(self.provider, "_request", return_value=[closed, forming]):
             candles = self.provider.fetch_klines("BTCUSDT", "1m", 2)
         self.assertEqual(len(candles), 1)
         self.assertEqual(candles[0].close, 103)
+
+    def test_one_minute_close_time_must_match_interval(self):
+        row = [1767225600000, "100", "105", "99", "103", "12", 1767225601000]
+        with patch.object(self.provider, "_request", return_value=[row]):
+            with self.assertRaisesRegex(MarketDataError, "one-minute interval"):
+                self.provider.fetch_klines("BTCUSDT", "1m", 1)
 
     def test_download_writes_manifest_and_validated_csv(self):
         from tempfile import TemporaryDirectory

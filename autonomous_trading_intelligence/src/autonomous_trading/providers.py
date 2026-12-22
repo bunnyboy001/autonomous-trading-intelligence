@@ -208,6 +208,8 @@ class BinancePublicData:
                 raise MarketDataError("Malformed kline timestamp") from exc
             if close_time_ms < open_time_ms:
                 raise MarketDataError("Kline closes before it opens")
+            if interval == "1m" and close_time_ms != open_time_ms + 59_999:
+                raise MarketDataError("Kline close time does not match the one-minute interval")
             if close_time_ms >= now_ms:
                 continue
             closed_rows.append(row)

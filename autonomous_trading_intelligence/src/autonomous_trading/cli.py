@@ -220,7 +220,12 @@ def run_cli(argv: list[str] | None = None) -> int:
         )
         stream = None
         try:
-            warmup = runtime.collector.collect_once(args.symbols, "1m", runtime.history_limit)
+            new_symbols = [
+                symbol for symbol in args.symbols
+                if runtime.candle_store.get_runtime_cursor(symbol, "1m") is None
+                and not runtime.candle_store.pending_stream_events((symbol,))
+            ]
+            warmup = runtime.collector.collect_once(new_symbols, "1m", runtime.history_limit)
             if any(not item.healthy for item in warmup) or any(
                 len(runtime.candle_store.load(symbol, "1m", runtime.history_limit))
                 < runtime.minimum_history for symbol in args.symbols
@@ -228,7 +233,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(json.dumps([asdict(item) for item in warmup], indent=2))
                 raise SystemExit("Validated, reachable REST warm-up with sufficient history is required.")
             rest = runtime.collector.provider
-            stream = BinanceKlineStream(args.symbols, max_attempts=args.max_attempts)
+            stream = BinanceKlineStream(
+                args.symbols, max_attempts=args.max_attempts, store=runtime.candle_store
+            )
             runtime.collector = WebSocketCandleCollector(runtime.candle_store, stream, rest)
             stream.start()
             cycle_count = 0
