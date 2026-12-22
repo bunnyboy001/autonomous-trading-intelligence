@@ -3,6 +3,7 @@ name = "autonomous-trading-intelligence"
 version = "0.1.0"
 description = "Paper-only adaptive trading research engine"
 requires-python = ">=3.11"
+dependencies = ["websocket-client==1.9.2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

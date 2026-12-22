@@ -100,6 +100,11 @@ class CandleStore:
                 symbol TEXT NOT NULL, interval TEXT NOT NULL, provider TEXT NOT NULL,
                 PRIMARY KEY(symbol, interval)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS candle_observations (
+                symbol TEXT NOT NULL, interval TEXT NOT NULL, timestamp TEXT NOT NULL,
+                provider TEXT NOT NULL, data_sha256 TEXT NOT NULL, observed_at_utc TEXT NOT NULL,
+                PRIMARY KEY(symbol, interval, timestamp, provider)
+            )""")
             db.execute("""INSERT OR IGNORE INTO candle_sources(symbol, interval, provider)
                 SELECT DISTINCT symbol, interval, 'Binance public spot REST API' FROM candles""")
 
@@ -154,6 +159,25 @@ class CandleStore:
                 (symbol.upper(), interval),
             ).fetchone()
         return row[0] if row else None
+
+    def record_observation(self, symbol: str, interval: str, candle: Candle,
+                           provider: str, observed: datetime) -> None:
+        timestamp = candle.timestamp.astimezone(timezone.utc).isoformat()
+        row = (timestamp, candle.open, candle.high, candle.low, candle.close, candle.volume)
+        digest = hashlib.sha256(json.dumps(
+            [row], separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")).hexdigest()
+        with self._connect() as db:
+            db.execute("""INSERT OR IGNORE INTO candle_observations
+                (symbol, interval, timestamp, provider, data_sha256, observed_at_utc)
+                VALUES (?, ?, ?, ?, ?, ?)""",
+                (symbol.upper(), interval, timestamp, provider, digest,
+                 observed.astimezone(timezone.utc).isoformat()))
+            stored = db.execute("""SELECT data_sha256 FROM candle_observations
+                WHERE symbol=? AND interval=? AND timestamp=? AND provider=?""",
+                (symbol.upper(), interval, timestamp, provider)).fetchone()
+            if stored is None or stored[0] != digest:
+                raise MarketDataError("Conflicting candle observation checksum")
 
 
     def get_runtime_cursor(self, symbol: str, interval: str) -> datetime | None:
@@ -234,7 +258,8 @@ class LiveCandleCollector:
                 data_sha256 = hashlib.sha256(json.dumps(
                     canonical_rows, separators=(",", ":"), allow_nan=False,
                 ).encode("utf-8")).hexdigest()
-                self.store.ensure_source(symbol, interval, provider_name)
+                source_name = getattr(self.provider, "candle_source_name", provider_name)
+                self.store.ensure_source(symbol, interval, source_name)
                 existing = self.store.load(symbol, interval, limit)
                 if existing and candles[-1].timestamp < existing[-1].timestamp:
                     raise MarketDataError("Provider returned older data than the stored latest candle")

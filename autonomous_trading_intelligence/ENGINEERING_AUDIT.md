@@ -105,6 +105,14 @@ availability elsewhere; proxy paths were not tested by this diagnostic.
 
 ### High — feed reliability is not production-ready
 
+- Binance's 1-minute public WebSocket can now feed the existing paper runtime
+  after validated REST warm-up. Closed events use a bounded queue and
+  per-observation source/checksum records; forming, stale, gapped or
+  inconsistent data fails closed. Reconnects are bounded and gaps still require
+  operator intervention. Socket and REST-ticker availability remain separate.
+  At 03:15 UTC on 2026-12-22, DNS failed for `stream.binance.com`; no socket
+  handshake, subscription, real candle or stream-driven paper decision was
+  verified. The implementation and restart tests use synthetic messages.
 - The Binance and independent Bybit adapters validate completed public spot
   klines, retry transient failures with bounded per-host attempts/backoff, and
   use documented host fallback. Bybit is selectable for historical download,

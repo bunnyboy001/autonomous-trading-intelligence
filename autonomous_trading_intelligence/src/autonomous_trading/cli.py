@@ -24,6 +24,8 @@ from .providers import BinancePublicData, BybitPublicData
 from .trade_store import TradeStore
 from .dataset_quality import sha256_file
 from .network_diagnostics import run_diagnostics
+from .websocket_diagnostics import diagnose_websocket
+from .binance_stream import BinanceKlineStream, WebSocketCandleCollector, SYMBOLS
 
 
 INTERVAL_SECONDS = {
@@ -176,6 +178,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--sample-dir", type=Path, default=Path("data/real_market_samples"),
         help="directory for validated public market samples (never synthetic fixtures)",
     )
+    ws_diagnose = sub.add_parser(
+        "diagnose-websocket", help="probe the direct Binance WebSocket and subscription"
+    )
+    ws_diagnose.add_argument("--timeout", type=float, default=5.0)
+    ws_paper = sub.add_parser(
+        "paper-websocket", help="run buffered Binance 1m WebSocket paper trading"
+    )
+    ws_paper.add_argument("--symbols", nargs="+", choices=SYMBOLS, default=SYMBOLS)
+    ws_paper.add_argument("--db", default="data/forward_paper.sqlite")
+    ws_paper.add_argument("--cycles", type=int, default=1, help="0 means run continuously")
+    ws_paper.add_argument("--max-attempts", type=int, default=5)
+    ws_paper.add_argument("--starting-equity", type=float, default=10_000.0)
+    ws_paper.add_argument("--fee-rate", type=float, default=0.001)
+    ws_paper.add_argument("--slippage-rate", type=float, default=0.0005)
     development = sub.add_parser(
         "research-development", help="compare fixed regimes and stress cases without evaluating the holdout"
     )
@@ -190,6 +206,45 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_cli(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "diagnose-websocket":
+        result = diagnose_websocket(args.timeout)
+        print(json.dumps(result, indent=2))
+        return 0 if (result["subscription"]["status"] == "acknowledged"
+                     and result["market_data"]["status"].startswith("validated_")) else 2
+    if args.command == "paper-websocket":
+        if args.cycles < 0 or not 1 <= args.max_attempts <= 10:
+            raise SystemExit("cycles must be >= 0 and max-attempts must be in [1, 10]")
+        runtime = build_binance_paper_runtime(
+            args.db, args.symbols, args.starting_equity, "1m",
+            args.fee_rate, args.slippage_rate,
+        )
+        stream = None
+        try:
+            warmup = runtime.collector.collect_once(args.symbols, "1m", runtime.history_limit)
+            if any(not item.healthy for item in warmup) or any(
+                len(runtime.candle_store.load(symbol, "1m", runtime.history_limit))
+                < runtime.minimum_history for symbol in args.symbols
+            ):
+                print(json.dumps([asdict(item) for item in warmup], indent=2))
+                raise SystemExit("Validated, reachable REST warm-up with sufficient history is required.")
+            rest = runtime.collector.provider
+            stream = BinanceKlineStream(args.symbols, max_attempts=args.max_attempts)
+            runtime.collector = WebSocketCandleCollector(runtime.candle_store, stream, rest)
+            stream.start()
+            cycle_count = 0
+            while args.cycles == 0 or cycle_count < args.cycles:
+                result = runtime.run_once()
+                print(json.dumps(asdict(result), indent=2, default=str), flush=True)
+                cycle_count += 1
+                if stream.thread is not None and not stream.thread.is_alive():
+                    raise SystemExit(f"WebSocket stopped: {stream.error}")
+            return 0 if all(item.healthy for item in result.feed) else 2
+        finally:
+            try:
+                if stream is not None:
+                    stream.close()
+            finally:
+                runtime.close()
     if args.command == "diagnose-network":
         report = run_diagnostics(args.timeout, args.sample_dir)
         print(json.dumps(report, indent=2))

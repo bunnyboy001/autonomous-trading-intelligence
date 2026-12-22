@@ -21,6 +21,69 @@ tests a direct connection and does not diagnose any configured HTTP proxy.
 Mocked unit tests never establish actual connectivity. Exit status 2 means at
 least one provider failed or returned invalid data.
 
+## Binance WebSocket paper runtime
+
+Install the project and run both direct diagnostics before attempting a session:
+
+```bash
+python -m pip install -e .
+python -m autonomous_trading.cli diagnose-websocket --timeout 5
+python -m autonomous_trading.cli diagnose-network --timeout 5
+python -m autonomous_trading.cli paper-websocket --symbols BTCUSDT ETHUSDT SOLUSDT --cycles 0 --db data/forward_paper.sqlite
+python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
+```
+
+Stop the continuous runner with Ctrl-C before running the final report command,
+or run the report in a separate terminal.
+
+`diagnose-websocket` separately reports DNS, TCP, certificate-verified TLS,
+WebSocket handshake, subscription acknowledgement, and a validated BTCUSDT
+event. It connects directly to `wss://stream.binance.com:9443/ws`; a
+`validated_forming` event is not a completed candle. Exit status 2 means no
+acknowledged subscription with a validated event was observed. The REST
+diagnostic tests `data-api.binance.vision` separately. A DNS failure does not
+prove an exchange-wide outage or geographic restriction.
+
+The paper runner resolves public spot filters and fetches at least 80 fresh,
+contiguous completed 1-minute candles per symbol over REST **before** starting
+the stream. A failed warm-up aborts startup. Each WebSocket message is checked
+for symbol, interval, timestamps, freshness, OHLCV and Binance's `k.x` closed
+flag. Forming candles never enter the decision queue. Completed candles are
+buffered in a bounded thread-safe queue and processed one at a time through the
+existing collector and paper engine. Server pings are answered by the WebSocket
+library; the client also sends pings. A stale symbol, disconnect, invalid
+message, conflicting duplicate, gap or queue overflow blocks new risk.
+Reconnect attempts are bounded over the lifetime of the process (default 5,
+configurable from 1 to 10)
+with exponential backoff and jitter; exhausted attempts or queue overflow
+require an operator restart. Gaps and unsafe restart cursors require operator
+review and are not silently backfilled or replayed as forward decisions. The
+queue is in memory; events not processed before a crash are not recoverable
+from it. Cursor gaps after restart therefore halt processing.
+
+Per-cycle feed health retains the transport and a checksum of the normalized
+batch. The `candle_observations` SQLite table additionally records the
+WebSocket provider, observation time and checksum of each normalized closed
+event. The existing `candle_sources` value is retained as the Binance REST
+source-family compatibility key for warm-up and streaming; it is not a
+per-candle transport label.
+
+Ticker prices and instrument filters still require live Binance REST responses.
+Ticker refreshes use the existing synchronous REST retry path and can delay
+paper processing during an outage; the queue does not provide hard-real-time
+execution or guaranteed stop fills.
+There is no automatic REST fallback or claim that switching transports bypasses
+DNS/network restrictions. The existing `paper-run --provider binance` command
+is a manual REST-only alternative **only if** its public endpoints actually
+respond and its feed-health checks pass. Neither command uses credentials or
+real orders. Run the synthetic tests with `python -m pytest -q`; passing tests
+does not prove connectivity, forward decisions or performance.
+
+On 2026-12-22 at 03:15 UTC the WebSocket diagnostic failed DNS for
+`stream.binance.com`; TCP, TLS, handshake and subscription were not attempted.
+The direct REST diagnostic also failed DNS for `data-api.binance.vision`. No
+genuine market event or forward paper decision was verified in that probe.
+
 The Binance adapter is read-only. It tries these public REST hosts in order
 with at most two attempts per host for transient network, rate-limit and server
 errors; exponential backoff and numeric `Retry-After` delays are capped at two

@@ -626,6 +626,9 @@ Quick start on an internet-connected computer after `python -m pip install -e .`
 python -m autonomous_trading.cli download --symbol BTCUSDT --interval 1h --candles 5000 --output data/raw/BTCUSDT_1h.csv
 python -m autonomous_trading.cli backtest --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategy trend_breakout --report reports/BTCUSDT_trend.json --trades reports/BTCUSDT_trades.csv
 python -m autonomous_trading.cli validate --csv data/raw/BTCUSDT_1h.csv --symbol BTCUSDT --interval 1h --strategies trend_breakout mean_reversion --folds 5 --report reports/BTCUSDT_walk_forward.json
+python -m autonomous_trading.cli diagnose-websocket --timeout 5
+python -m autonomous_trading.cli paper-websocket --symbols BTCUSDT ETHUSDT SOLUSDT --cycles 0 --db data/forward_paper.sqlite
+# Alternatively, after verifying REST reachability:
 python -m autonomous_trading.cli paper-run --symbols BTCUSDT ETHUSDT SOLUSDT --interval 1m --poll-seconds 15 --cycles 0 --db data/forward_paper.sqlite
 python -m autonomous_trading.cli paper-report --db data/forward_paper.sqlite
 ```
