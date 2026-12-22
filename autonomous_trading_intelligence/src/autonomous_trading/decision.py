@@ -7,6 +7,7 @@ from .models import TradeIdea
 from .regime import classify_regime
 from .scoring import Evidence, score_evidence
 from .strategies import StrategySignal, evaluate_strategies
+from .strategy_policy import eligible_strategies_for_regime
 
 
 @dataclass(frozen=True)
@@ -66,11 +67,11 @@ def make_decision(
     minimum_score: float = 0.72,
     maximum_volatility_atr_fraction: float = 0.04,
 ) -> Decision:
-    """Select at most one candidate using strategy and context evidence.
+    """Select at most one candidate using regime eligibility and context evidence.
 
     The combined score is 65% strategy score and 35% context evidence. Unknown
-    liquidity/macro inputs are neutral, not fabricated. High-volatility regimes
-    are blocked pending a dedicated volatility-aware risk model.
+    liquidity/macro inputs are neutral, not fabricated. Regime eligibility is
+    applied before scoring; elevated volatility remains fail-closed.
     """
     if not 0 <= minimum_score <= 1:
         raise ValueError("minimum_score must be between 0 and 1")
@@ -78,11 +79,12 @@ def make_decision(
         raise ValueError("maximum_volatility_atr_fraction must be positive")
 
     regime = classify_regime(row)
-    if regime.label in {"warming_up", "unknown"}:
-        return Decision(None, regime.label, regime.rationale)
-
-    if regime.label.startswith("high_volatility_"):
-        return Decision(None, regime.label, "Rejected: high-volatility regime requires a dedicated risk model.")
+    allowed = eligible_strategies_for_regime(regime.label)
+    if not allowed:
+        return Decision(
+            None, regime.label,
+            f"No strategy is enabled for regime {regime.label}; standing aside."
+        )
 
     candidates = evaluate_strategies(row)
     if not candidates:
@@ -91,11 +93,10 @@ def make_decision(
     assessments: list[CandidateAssessment] = []
     eligible: list[tuple[float, StrategySignal]] = []
     for candidate in candidates:
-        directional_regime = regime.label
-        if candidate.strategy == "mean_reversion" and directional_regime in {"trending_up", "trending_down"}:
+        if candidate.strategy not in allowed:
             assessments.append(CandidateAssessment(
                 candidate.strategy, candidate.side.value, candidate.score, 0.0, 0.0,
-                False, "Mean reversion is blocked in a directional trend."
+                False, f"{candidate.strategy} is not eligible in regime {regime.label}."
             ))
             continue
 
@@ -107,7 +108,7 @@ def make_decision(
                 ))
                 continue
 
-        evidence = _context_evidence(row, candidate, directional_regime)
+        evidence = _context_evidence(row, candidate, regime.label)
         context_score = score_evidence(evidence)
         combined = 0.65 * candidate.score + 0.35 * context_score
         accepted = combined >= minimum_score
@@ -143,6 +144,6 @@ def make_decision(
                    f"context_score={next(a.context_score for a in assessments if a.strategy == selected.strategy):.3f}.")
     )
     return Decision(
-        idea, regime.label, "Highest-scoring candidate passed context and risk filters.",
+        idea, regime.label, "Highest-scoring regime-eligible candidate passed context and risk filters.",
         selected.strategy, quality_score, tuple(assessments)
     )
